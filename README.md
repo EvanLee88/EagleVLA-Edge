@@ -818,6 +818,7 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA Conversion and Usage](docs/smolvla-adaptation-status.md) | Convert SmolVLA and use the CPU/CUDA foreground server. |
 | [SmolVLA CUDA Profiling](docs/smolvla-cuda-profiling.md) | Completed stage timings, validation boundaries, and measured baselines. |
 | [SmolVLA CUDA Optimization](docs/smolvla-cuda-optimization-plan.md) | Staged optimization plan, correctness gates, and execution results. |
+| [SmolVLA on Jetson Orin](docs/smolvla-orin-vision-optimization.md) | Vision softmax and RGB preprocessing optimizations, latency, and bitwise validation. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |

@@ -14,6 +14,8 @@
 #include <vector>
 #include <memory>
 #include <fstream>
+#include <limits>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -540,6 +542,19 @@ struct clip_image_f32 {
 
     void cpy_buf(const std::vector<float> & new_buf) {
         buf = new_buf;
+    }
+
+    // Adopt an already normalized HWC RGB buffer without allocating or copying it.
+    bool take_rgb(clip_image_size size, std::vector<float> && pixels) {
+        if (size.width <= 0 || size.height <= 0 ||
+            (size_t) size.width > std::numeric_limits<size_t>::max() / (size_t) size.height / 3 ||
+            pixels.size() != (size_t) size.width * (size_t) size.height * 3) {
+            return false;
+        }
+        nx_ = size.width;
+        ny_ = size.height;
+        buf = std::move(pixels);
+        return true;
     }
 
     void from_u8(const clip_image_u8 & img) {

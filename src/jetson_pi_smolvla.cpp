@@ -87,11 +87,21 @@ int32_t smolvla_tokenizer_encode(const smolvla_tokenizer * tokenizer, const char
 // input
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 
 namespace smolvla_input {
+
+// All 256 exact float divisions, not multiplication by a rounded reciprocal.
+static constexpr auto rgb_unit = [] {
+    std::array<float, 256> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = (float) i / 255.0f;
+    }
+    return values;
+}();
 
 bool preprocess_rgb(const uint8_t * rgb, int width, int height,
                     int target_width, int target_height,
@@ -137,11 +147,11 @@ bool preprocess_rgb(const uint8_t * rgb, int width, int height,
             const auto & sample = x_samples[x];
             const float fx = sample.fraction;
             for (int c = 0; c < 3; ++c) {
-                // Keep byte / 255 and horizontal-then-vertical interpolation ordering.
-                const float a = ((float) row0[sample.offset0 + c] / 255.0f) * (1.0f - fx) +
-                                ((float) row0[sample.offset1 + c] / 255.0f) * fx;
-                const float b = ((float) row1[sample.offset0 + c] / 255.0f) * (1.0f - fx) +
-                                ((float) row1[sample.offset1 + c] / 255.0f) * fx;
+                // Preserve horizontal-then-vertical interpolation and FP32 rounding.
+                const float a = rgb_unit[row0[sample.offset0 + c]] * (1.0f - fx) +
+                                rgb_unit[row0[sample.offset1 + c]] * fx;
+                const float b = rgb_unit[row1[sample.offset0 + c]] * (1.0f - fx) +
+                                rgb_unit[row1[sample.offset1 + c]] * fx;
                 dst[(size_t) x * 3 + c] = (a * (1.0f - fy) + b * fy) * 2.0f - 1.0f;
             }
         }
@@ -335,9 +345,12 @@ bool smolvla_vision::encode(const uint8_t * rgb, int width, int height, std::vec
         std::vector<float> pixels;
         // The currently supported SmolVLA base checkpoint uses a 512x512 encoder.
         if (!smolvla_input::preprocess_rgb(rgb, width, height, 512, 512, pixels, error)) return false;
-        clip_image_f32 image;
-        image.set_size({512, 512}, false, false);
-        image.cpy_buf(pixels);
+        clip_image_f32_batch batch;
+        auto & image = batch.entries.emplace_back();
+        if (!image.take_rgb({512, 512}, std::move(pixels))) {
+            error = "invalid preprocessed RGB buffer";
+            return false;
+        }
         const int n_tokens = clip_n_output_tokens(state->vision, &image);
         const int n_embd = clip_n_mmproj_embd(state->vision);
         if (n_tokens <= 0 || n_embd <= 0 || (size_t) n_tokens > std::numeric_limits<size_t>::max() / (size_t) n_embd) {
@@ -345,7 +358,7 @@ bool smolvla_vision::encode(const uint8_t * rgb, int width, int height, std::vec
             return false;
         }
         embeddings.resize((size_t) n_tokens * n_embd);
-        if (!clip_image_encode(state->vision, state->threads, &image, embeddings)) {
+        if (!clip_image_batch_encode(state->vision, state->threads, &batch, embeddings)) {
             embeddings.clear();
             error = "vision encoding failed";
             return false;

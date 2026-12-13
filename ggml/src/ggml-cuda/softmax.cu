@@ -149,6 +149,53 @@ static __global__ void soft_max_f32(
     }
 }
 
+#ifndef GGML_USE_HIP
+// Fixed Orin vision softmax. Map four logical warps to each physical warp,
+// but keep the same 32-column groups, lane-0 partials, and second XOR tree
+// as the 1024-thread kernel. Adding columns locally would change rounding.
+static __global__ void soft_max_f32_orin_vision(const float * x, float * dst, float scale) {
+    constexpr int cols = 1024;
+    constexpr int threads = 256;
+    constexpr int per_thread = cols / threads;
+    static_assert(WARP_SIZE == 32);
+    const int tid = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int row = blockIdx.x + blockIdx.y * gridDim.x;
+    x   += row * cols;
+    dst += row * cols;
+
+    __shared__ float max_by_warp[WARP_SIZE];
+    __shared__ float sum_by_warp[WARP_SIZE];
+    float vals[per_thread];
+#pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        vals[j] = x[tid + j * threads] * scale + 0.0f;
+        const float m = warp_reduce_max(max(-INFINITY, vals[j]));
+        if (lane == 0) {
+            max_by_warp[warp + j * (threads / WARP_SIZE)] = m;
+        }
+    }
+    __syncthreads();
+    const float row_max = warp_reduce_max(max_by_warp[lane]);
+
+#pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        vals[j] = expf(vals[j] - row_max);
+        const float s = warp_reduce_sum(0.0f + vals[j]);
+        if (lane == 0) {
+            sum_by_warp[warp + j * (threads / WARP_SIZE)] = s;
+        }
+    }
+    __syncthreads();
+    const float inv_sum = 1.0f / warp_reduce_sum(sum_by_warp[lane]);
+#pragma unroll
+    for (int j = 0; j < per_thread; ++j) {
+        dst[tid + j * threads] = vals[j] * inv_sum;
+    }
+}
+#endif // GGML_USE_HIP
+
 // TODO: Template to allow keeping ncols in registers if they fit
 static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __restrict__ x,
                                                                 float * __restrict__ dst,
@@ -298,8 +345,7 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
                 // Orin vision attention only; all other invocations retain the original kernel.
                 if (ggml_cuda_info().devices[id].cc == 870 && mask == nullptr && sinks == nullptr &&
                     p.max_bias == 0.0f && p.ne01 == 1024 && p.ne02 == 12 && p.ne03 == 1) {
-                    soft_max_f32<true, ncols, block, T, true>
-                        <<<block_nums, block_dims, WARP_SIZE * sizeof(float), stream>>>(x, mask, sinks, dst, p);
+                    soft_max_f32_orin_vision<<<block_nums, 256, 0, stream>>>(x, dst, p.scale);
                     return true;
                 }
             }
