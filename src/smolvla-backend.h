@@ -3,6 +3,7 @@
 #include "jetson_pi_smolvla.h"
 #include "ggml-backend.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -25,4 +26,18 @@ inline ggml_backend_dev_t smolvla_backend_device(const smolvla_backend_options &
         return nullptr;
     }
     return device;
+}
+
+// Internal to one synchronous policy request. The prefix cache remains alive
+// until sample returns; only forward_impl can publish a validated cache.
+struct smolvla_device_kv {
+    ggml_backend_t backend = nullptr;
+    ggml_tensor * k[16] = {};
+    ggml_tensor * v[16] = {};
+    size_t tokens = 0;
+};
+
+inline bool smolvla_path_enabled(const char * key) {
+    const char * env = std::getenv(key);
+    return !env || std::strcmp(env, "1") == 0;
 }

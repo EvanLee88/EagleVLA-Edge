@@ -1382,6 +1382,12 @@ bool smolvla_expert::forward(const float * suffix, const std::vector<std::vector
 bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<std::vector<float>> & keys,
                             const std::vector<std::vector<float>> & values, const std::vector<uint8_t> & mask,
                             std::vector<float> & actions, std::string & error) {
+    return sample_impl(noise, keys, values, mask, actions, error, nullptr);
+}
+
+bool smolvla_expert::sample_impl(const std::vector<float> & noise, const std::vector<std::vector<float>> & keys,
+                                 const std::vector<std::vector<float>> & values, const std::vector<uint8_t> & mask,
+                                 std::vector<float> & actions, std::string & error, const smolvla_device_kv * device) {
     if (noise.size() != 50 * 32) { actions.clear(); error = "invalid action noise shape"; return false; }
     smolvla_expert_mlp::sample_workspace work;
     const char * resident_mode = std::getenv("SMOLVLA_EXPERT_RESIDENT");
@@ -1395,6 +1401,11 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
     const bool complete_step = chain && (!step_mode || std::strcmp(step_mode, "1") == 0);
     const char * packed_mode = std::getenv("SMOLVLA_EXPERT_PACK_CROSS");
     const bool packed = complete_step && (!packed_mode || std::strcmp(packed_mode, "1") == 0);
+    if (device && (!packed || device->tokens != mask.size() ||
+        !device->backend || ggml_backend_get_device(device->backend) !=
+            ggml_backend_get_device(state->layers.front()->state->execution->cuda.get()))) {
+        actions.clear(); error = "invalid device prefix cache"; return false;
+    }
     auto & chain_cache = complete_step ? (packed ? state->packed_step : state->step) : state->chain;
     bool prepared = false;
 #if defined(SMOLVLA_NVTX)
@@ -1410,9 +1421,9 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
         if (!prepared) {
             // Keep setup inside Euler's first callback: noise validation and the
             // existing encode/input validation ordering remain ahead of setup.
-            if (mask.empty() || keys.size() != 16 || values.size() != 16) { err = "invalid expert input"; return false; }
+            if (mask.empty() || (!device && (keys.size() != 16 || values.size() != 16))) { err = "invalid expert input"; return false; }
             if (chain && mask.size() > 1024 - 50) { err = "invalid attention input"; return false; }
-            for (size_t i = 0; i < 16; ++i) {
+            for (size_t i = 0; !device && i < 16; ++i) {
                 if (keys[i].size() != mask.size() * 320 || values[i].size() != mask.size() * 320) {
                     err = "invalid expert KV cache shape"; return false;
                 }
@@ -1496,7 +1507,7 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
             if (packed && !work.resident_uploaded[1]) {
                 SMOLVLA_PROFILE_SCOPE("smolvla.expert.cross_kv_packed");
                 const size_t tokens = mask.size();
-                for (size_t i = 1; i < state->layers.size(); i += 2) {
+                for (size_t i = 1; !device && i < state->layers.size(); i += 2) {
                     for (size_t j = 0; j < tokens * 320; ++j) {
                         if (!std::isfinite(keys[i][j]) || !std::isfinite(values[i][j])) {
                             err = "non-finite prefix cache"; return false;
@@ -1512,12 +1523,12 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                     for (size_t i = 1; i < state->layers.size(); i += 2) {
                         auto & weights = *state->layers[i]->state;
                         for (size_t j = 0; j < 2; ++j) {
-                            auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 320, tokens);
+                            auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 5, tokens);
                             ggml_set_input(input);
                             // All sixteen inputs are uploaded before this graph runs.
                             ggml_set_output(input);
                             candidate->input[i/2][j] = input;
-                            auto * projected = ggml_mul_mat(ctx, j ? weights.v : weights.k, input);
+                            auto * projected = ggml_mul_mat(ctx, j ? weights.v : weights.k, ggml_reshape_2d(ctx, input, 320, tokens));
                             // Retain the original F32 projection and test it before
                             // use; the subsequent layout ops only copy its values.
                             ggml_set_output(projected);
@@ -1545,8 +1556,13 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                     std::lock_guard<std::mutex> lock(cross.runtime.backends->mutex);
                     auto * gpu = cross.runtime.backends->cuda.get();
                     for (size_t i = 1; i < state->layers.size(); i += 2) {
-                        ggml_backend_tensor_set_async(gpu, cross.input[i/2][0], keys[i].data(), 0, keys[i].size() * sizeof(float));
-                        ggml_backend_tensor_set_async(gpu, cross.input[i/2][1], values[i].data(), 0, values[i].size() * sizeof(float));
+                        if (device) {
+                            ggml_backend_tensor_copy_async(gpu, gpu, device->k[i], cross.input[i/2][0]);
+                            ggml_backend_tensor_copy_async(gpu, gpu, device->v[i], cross.input[i/2][1]);
+                        } else {
+                            ggml_backend_tensor_set_async(gpu, cross.input[i/2][0], keys[i].data(), 0, keys[i].size() * sizeof(float));
+                            ggml_backend_tensor_set_async(gpu, cross.input[i/2][1], values[i].data(), 0, values[i].size() * sizeof(float));
+                        }
                     }
                     status = ggml_backend_sched_graph_compute_async(cross.runtime.sched.get(), cross.graph);
                     if (status == GGML_STATUS_SUCCESS) {
@@ -1562,12 +1578,25 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                 if (status != GGML_STATUS_SUCCESS) { state->cross.reset(); err = "packed cross KV graph failed"; return false; }
                 if (!std::isfinite(validation)) { err = "invalid key/value"; return false; }
             }
+            if (device && !work.resident_uploaded[0]) {
+                // Device K/V has already passed the canonical Prefix checks.
+                // Public sample() still validates all host-supplied values.
+                auto & runtime = chain_cache->combined.runtime;
+                std::lock_guard<std::mutex> lock(runtime.backends->mutex);
+                auto * gpu = runtime.backends->cuda.get();
+                for (size_t i = 0; i < state->layers.size(); i += 2) {
+                    auto & layer = chain_cache->layers[i];
+                    ggml_backend_tensor_copy_async(gpu, gpu, device->k[i], layer.prefix_k);
+                    ggml_backend_tensor_copy_async(gpu, gpu, device->v[i], layer.prefix_v);
+                }
+                ggml_backend_synchronize(gpu);
+            }
             // Per-request flags, never cache contents solely by tensor shape.
             for (size_t i = 0; i < state->layers.size(); ++i) {
                 if (work.resident_uploaded[i]) continue;
                 const bool cross = state->layers[i]->state->cross;
                 auto & layer = chain_cache->layers[i];
-                if (!packed || !cross) {
+                if (!device && (!packed || !cross)) {
                     const auto & k = cross ? work.projected_k[i] : keys[i];
                     const auto & v = cross ? work.projected_v[i] : values[i];
                     for (size_t j = 0; j < k.size(); ++j) if (!std::isfinite(k[j]) || !std::isfinite(v[j])) {
@@ -1699,7 +1728,8 @@ prefix_layer_outputs build_resident_prefix_layer(ggml_context * ctx, const layer
     auto * k=rope(round(ggml_mul_mat(ctx,w.k,norm)),5);
     auto * v=round(ggml_mul_mat(ctx,w.v,norm));
     retain(v); validate(k); validate(v);
-    result.key=k; result.value=v;
+    result.key=k; result.value=ggml_reshape_3d(ctx,v,64,5,n);
+    retain(result.value);
     if (l+1<layers) {
         auto * q=rope(round(ggml_mul_mat(ctx,w.q,norm)),15);
         validate(q);
@@ -1942,7 +1972,14 @@ bool smolvla_prefix::assemble(const std::vector<std::vector<float>> & images, co
 bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vector<uint8_t> & mask,
                              const std::vector<int32_t> & positions, std::vector<std::vector<float>> & keys,
                              std::vector<std::vector<float>> & values, std::string & error) {
+    return forward_impl(prefix, mask, positions, keys, values, error, nullptr);
+}
+
+bool smolvla_prefix::forward_impl(const std::vector<float> & prefix, const std::vector<uint8_t> & mask,
+                                  const std::vector<int32_t> & positions, std::vector<std::vector<float>> & keys,
+                                  std::vector<std::vector<float>> & values, std::string & error, smolvla_device_kv * device) {
     keys.clear(); values.clear(); error.clear();
+    if (device) *device = {};
     const size_t n=positions.size();
     if(!n || n>1024 || prefix.size()!=n*960 || mask.size()!=n*n) { error="invalid prefix input shape"; return false; }
     for(float x:prefix) if(!std::isfinite(x)) { error="non-finite prefix"; return false; }
@@ -1991,8 +2028,10 @@ bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vecto
             state->chain=std::move(candidate);
         }
         auto & cache=*state->chain;
-        std::vector<std::vector<float>> next_keys(layers,std::vector<float>(n*320));
-        std::vector<std::vector<float>> next_values(layers,std::vector<float>(n*320));
+        std::vector<std::vector<float>> next_keys, next_values;
+        if (!device) {
+            for (int i=0;i<layers;++i) { next_keys.emplace_back(n*320); next_values.emplace_back(n*320); }
+        }
         float validation[layers]={};
         ggml_status status;
         {
@@ -2009,8 +2048,10 @@ bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vecto
                 for (int l=0;l<layers;++l) {
                     const auto & layer=cache.layer[l];
                     ggml_backend_tensor_get_async(gpu,layer.validation,&validation[l],0,sizeof(float));
-                    ggml_backend_tensor_get_async(gpu,layer.key,next_keys[l].data(),0,n*320*sizeof(float));
-                    ggml_backend_tensor_get_async(gpu,layer.value,next_values[l].data(),0,n*320*sizeof(float));
+                    if (!device) {
+                        ggml_backend_tensor_get_async(gpu,layer.key,next_keys[l].data(),0,n*320*sizeof(float));
+                        ggml_backend_tensor_get_async(gpu,layer.value,next_values[l].data(),0,n*320*sizeof(float));
+                    }
                 }
             }
             ggml_backend_sched_synchronize(sched);
@@ -2021,9 +2062,16 @@ bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vecto
         for (float v:validation) {
             if (!std::isfinite(v)) { error="non-finite resident prefix intermediate"; return false; }
         }
-        keys.swap(next_keys); values.swap(next_values);
+        if (device) {
+            device->backend = cache.runtime.backends->cuda.get();
+            device->tokens = n;
+            for (int l=0;l<layers;++l) { device->k[l]=cache.layer[l].key; device->v[l]=cache.layer[l].value; }
+        } else {
+            keys.swap(next_keys); values.swap(next_values);
+        }
         return true;
     }
+    if (device) { error="device prefix cache requires CUDA prefix chain"; return false; }
     std::vector<float> hidden=prefix;
     std::vector<std::vector<float>> next_keys, next_values;
     for(int l=0;l<layers;++l) {

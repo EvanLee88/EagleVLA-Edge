@@ -419,6 +419,7 @@ struct prepared_camera {
 
 struct smolvla_policy::impl {
     bool can_pipeline_vision = false;
+    bool cuda = false;
     // Destroy the policy graphs before freeing their model-owned weights.
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::unique_ptr<smolvla_vision> vision;
@@ -436,7 +437,8 @@ std::unique_ptr<smolvla_policy> smolvla_policy::open(const char * model, const c
         auto device = smolvla_backend_device(backend, error);
         if (!device) return nullptr;
         auto p=std::unique_ptr<smolvla_policy>(new smolvla_policy);
-        p->state->can_pipeline_vision = backend.backend == smolvla_backend::cuda && threads >= 2;
+        p->state->cuda = backend.backend == smolvla_backend::cuda;
+        p->state->can_pipeline_vision = p->state->cuda && threads >= 2;
         p->state->tokenizer.reset(smolvla_tokenizer_open(model));
         if (!p->state->tokenizer) { error="cannot load SmolVLA tokenizer"; return nullptr; }
         p->state->vision=smolvla_vision::open(mmproj,threads,error,backend); if (!p->state->vision) return nullptr;
@@ -546,16 +548,21 @@ bool smolvla_policy::infer(const std::vector<smolvla_rgb_image> & images, const 
     measured.prefix_prepare_ms = elapsed_ms(prepare_start);
     const auto prefill_start = now();
     std::vector<std::vector<float>> keys,values;
+    smolvla_device_kv kv;
+    const bool bridge = state->cuda && smolvla_path_enabled("SMOLVLA_DEVICE_KV") &&
+        smolvla_path_enabled("SMOLVLA_PREFIX_RESIDENT") && smolvla_path_enabled("SMOLVLA_PREFIX_CHAIN") &&
+        smolvla_path_enabled("SMOLVLA_EXPERT_RESIDENT") && smolvla_path_enabled("SMOLVLA_EXPERT_CHAIN") &&
+        smolvla_path_enabled("SMOLVLA_EXPERT_STEP") && smolvla_path_enabled("SMOLVLA_EXPERT_PACK_CROSS");
     {
         SMOLVLA_PROFILE_SCOPE("smolvla.prefix.prefill");
-        if (!state->prefix->forward(prefix,attention,positions,keys,values,error)) return false;
+        if (!state->prefix->forward_impl(prefix,attention,positions,keys,values,error,bridge ? &kv : nullptr)) return false;
     }
     measured.llm_prefill_ms = elapsed_ms(prefill_start);
     const auto expert_start = now();
     std::vector<float> padded_actions;
     {
         SMOLVLA_PROFILE_SCOPE("smolvla.expert");
-        if (!state->expert->sample(noise,keys,values,padding,padded_actions,error)) return false;
+        if (!state->expert->sample_impl(noise,keys,values,padding,padded_actions,error,bridge ? &kv : nullptr)) return false;
     }
     measured.action_expert_ms = elapsed_ms(expert_start);
     if (padded_actions.size() != 50*32) { error="unexpected action output shape"; return false; }

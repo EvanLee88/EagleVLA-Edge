@@ -209,6 +209,8 @@ private:
 #include <string>
 #include <vector>
 
+struct smolvla_device_kv;
+
 // Action expert for the smolvla_base architecture.
 // Cache vectors contain one [prefix_tokens, 5, 64] tensor per layer.
 class smolvla_expert {
@@ -229,6 +231,10 @@ public:
                 const std::vector<std::vector<float>> & values, const std::vector<uint8_t> & prefix_mask,
                 std::vector<float> & actions, std::string & error);
 private:
+    friend class smolvla_policy;
+    bool sample_impl(const std::vector<float> & noise, const std::vector<std::vector<float>> & keys,
+                     const std::vector<std::vector<float>> & values, const std::vector<uint8_t> & prefix_mask,
+                     std::vector<float> & actions, std::string & error, const smolvla_device_kv * device);
     smolvla_expert();
     struct impl;
     std::unique_ptr<impl> state;
@@ -265,6 +271,10 @@ public:
                  const std::vector<int32_t> & positions, std::vector<std::vector<float>> & keys,
                  std::vector<std::vector<float>> & values, std::string & error);
 private:
+    friend class smolvla_policy;
+    bool forward_impl(const std::vector<float> & prefix, const std::vector<uint8_t> & mask,
+                      const std::vector<int32_t> & positions, std::vector<std::vector<float>> & keys,
+                      std::vector<std::vector<float>> & values, std::string & error, smolvla_device_kv * device);
     smolvla_prefix();
     struct impl;
     std::unique_ptr<impl> state;

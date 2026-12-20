@@ -423,6 +423,8 @@ CUDA uses a single resident Prefix layer-chain graph and a complete Expert veloc
 `SMOLVLA_PREFIX_CHAIN=0` restores the previous single-layer resident graphs.
 The CUDA velocity-step path packs cross-attention K/V once per request on the device;
 `SMOLVLA_EXPERT_PACK_CROSS=0` restores the previous per-step layout path.
+With the default CUDA Prefix and packed Expert paths, foreground inference keeps the
+validated Prefix K/V on the device. `SMOLVLA_DEVICE_KV=0` restores the host handoff.
 `SMOLVLA_EXPERT_STEP=0` selects the 16-layer-chain comparison path;
 `SMOLVLA_EXPERT_CHAIN=0` selects single-layer Expert graphs, overriding the step selection.
 `SMOLVLA_PREFIX_RESIDENT=0` and `SMOLVLA_EXPERT_RESIDENT=0` independently
@@ -830,6 +832,7 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA K/V Layout on Jetson Orin](docs/smolvla-orin-kv-layout.md) | Request-local CUDA cross-K/V packing, vision V transpose, and the 200 ms target. |
 | [SmolVLA Vision FFN on Jetson Orin](docs/smolvla-orin-vision-ffn.md) | Exact vision FFN fusion, Expert synchronization, and measured progress toward 200 ms. |
 | [SmolVLA Exact CUDA Fusions on Jetson Orin](docs/smolvla-orin-element-probes.md) | Vision bias, grouped finite probes, and explicit BF16 rounding fusions. |
+| [SmolVLA Device K/V Bridge on Jetson Orin](docs/smolvla-orin-device-kv.md) | Device-resident Prefix-to-Expert K/V and the sub-200 ms p95 benchmark. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |
