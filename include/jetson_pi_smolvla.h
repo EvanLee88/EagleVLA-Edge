@@ -292,6 +292,10 @@ public:
                 int & token_count, int & embedding_width, std::string & error);
 
 private:
+    friend class smolvla_policy;
+    static constexpr int input_size = 512;
+    bool encode_preprocessed(std::vector<float> && pixels, std::vector<float> & embeddings,
+                             int & token_count, int & embedding_width, std::string & error);
     smolvla_vision();
     struct impl;
     std::unique_ptr<impl> state;

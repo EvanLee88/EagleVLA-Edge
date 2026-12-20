@@ -3,12 +3,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
 
 namespace {
+bool select_pipeline(const char * value) {
+#ifdef _WIN32
+    return _putenv_s("SMOLVLA_VISION_PIPELINE", value) == 0;
+#else
+    return setenv("SMOLVLA_VISION_PIPELINE", value, 1) == 0;
+#endif
+}
+
 bool exact(const std::vector<float> & a, const std::vector<float> & b) {
     return a.size() == b.size() && !a.empty() &&
            std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
@@ -100,6 +109,45 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "failure recovery failed: %s\n", error.c_str());
         return 1;
     }
-    std::puts("PASS: changed image/instruction/state/mask A->B->A, fresh B, timed/untimed parity, failure recovery");
+    auto mixed = images_a;
+    mixed[1] = {pixels_b.data(), 137, 277};
+    mixed[2] = {pixels_a.data(), 320, 192};
+    std::vector<float> serial, pipelined;
+    if (!select_pipeline("0") || !policy->infer(mixed, text_b, state_b, noise, serial, error) || !valid(serial) ||
+        !select_pipeline("1") || !policy->infer(mixed, text_b, state_b, noise, pipelined, error) ||
+        !exact(serial, pipelined)) {
+        std::fprintf(stderr, "serial/pipelined parity failed: %s\n", error.c_str());
+        return 1;
+    }
+    for (size_t camera = 0; camera < mixed.size(); ++camera) {
+        auto invalid = mixed;
+        // Camera 0 can fail with the worker still running. Cameras 1 and 2
+        // exercise both result slots, plus error ordering when both are bad.
+        invalid[camera].width = 0;
+        if (camera == 1) {
+            invalid[1] = {pixels_b.data(), 1, 46000}; // empty resize, before any pixel read
+            invalid[2].width = 0;
+        }
+        std::string serial_error;
+        for (const char * mode : {"0", "1"}) {
+            timings.total_ms = 1;
+            failed = a;
+            if (!select_pipeline(mode) || policy->infer(invalid, text_a, state_a, noise, failed, error, &timings) ||
+                error.empty() || !failed.empty() || !cleared(timings)) {
+                std::fprintf(stderr, "camera %zu failed to clear outputs in mode %s\n", camera, mode);
+                return 1;
+            }
+            if (*mode == '0') serial_error = error;
+            if (error != serial_error) {
+                std::fprintf(stderr, "camera %zu reported a different failure\n", camera);
+                return 1;
+            }
+        }
+        if (!policy->infer(mixed, text_b, state_b, noise, pipelined, error) || !exact(serial, pipelined)) {
+            std::fprintf(stderr, "camera %zu failure poisoned the next request: %s\n", camera, error.c_str());
+            return 1;
+        }
+    }
+    std::puts("PASS: changed image/instruction/state/mask A->B->A, fresh B, timed/untimed and serial/pipeline bitwise parity, failure recovery");
     return 0;
 }

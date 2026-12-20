@@ -343,11 +343,23 @@ bool smolvla_vision::encode(const uint8_t * rgb, int width, int height, std::vec
     error.clear();
     try {
         std::vector<float> pixels;
-        // The currently supported SmolVLA base checkpoint uses a 512x512 encoder.
-        if (!smolvla_input::preprocess_rgb(rgb, width, height, 512, 512, pixels, error)) return false;
+        if (!smolvla_input::preprocess_rgb(rgb, width, height, input_size, input_size, pixels, error)) return false;
+        return encode_preprocessed(std::move(pixels), embeddings, tokens, dimension, error);
+    } catch (const std::exception & e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool smolvla_vision::encode_preprocessed(std::vector<float> && pixels, std::vector<float> & embeddings,
+                                        int & tokens, int & dimension, std::string & error) {
+    embeddings.clear();
+    tokens = dimension = 0;
+    error.clear();
+    try {
         clip_image_f32_batch batch;
         auto & image = batch.entries.emplace_back();
-        if (!image.take_rgb({512, 512}, std::move(pixels))) {
+        if (!image.take_rgb({input_size, input_size}, std::move(pixels))) {
             error = "invalid preprocessed RGB buffer";
             return false;
         }
@@ -387,11 +399,26 @@ bool smolvla_vision::encode(const uint8_t * rgb, int width, int height, std::vec
 // policy
 #include "smolvla-backend.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <future>
+#include <system_error>
+#include <utility>
+
+namespace {
+struct prepared_camera {
+    std::vector<float> pixels;
+    std::string error;
+    bool ok = false;
+};
+}
 
 struct smolvla_policy::impl {
+    bool can_pipeline_vision = false;
     // Destroy the policy graphs before freeing their model-owned weights.
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::unique_ptr<smolvla_vision> vision;
@@ -409,6 +436,7 @@ std::unique_ptr<smolvla_policy> smolvla_policy::open(const char * model, const c
         auto device = smolvla_backend_device(backend, error);
         if (!device) return nullptr;
         auto p=std::unique_ptr<smolvla_policy>(new smolvla_policy);
+        p->state->can_pipeline_vision = backend.backend == smolvla_backend::cuda && threads >= 2;
         p->state->tokenizer.reset(smolvla_tokenizer_open(model));
         if (!p->state->tokenizer) { error="cannot load SmolVLA tokenizer"; return nullptr; }
         p->state->vision=smolvla_vision::open(mmproj,threads,error,backend); if (!p->state->vision) return nullptr;
@@ -454,11 +482,53 @@ bool smolvla_policy::infer(const std::vector<smolvla_rgb_image> & images, const 
     // Stage APIs complete their scheduler work and host readbacks before returning.
     const auto vit_start = now();
     std::vector<std::vector<float>> visual;
-    for (const auto & image:images) {
-        SMOLVLA_PROFILE_SCOPE(visual.empty() ? "smolvla.vision.camera0" :
-                              visual.size() == 1 ? "smolvla.vision.camera1" : "smolvla.vision.camera2");
+    std::array<prepared_camera, 2> prepared;
+    std::future<decltype(prepared)> pending;
+    const char * pipeline_mode = std::getenv("SMOLVLA_VISION_PIPELINE");
+    if (state->can_pipeline_vision && (!pipeline_mode || std::strcmp(pipeline_mode, "1") == 0)) {
+        try {
+            // The worker owns its outputs and only reads the next two raw images.
+            // std::launch::async joins on destruction if camera 0 fails before get().
+            pending = std::async(std::launch::async, [next = std::array<smolvla_rgb_image, 2>{images[1], images[2]}] {
+                std::array<prepared_camera, 2> out;
+                for (size_t i = 0; i < next.size(); ++i) {
+                    const auto & image = next[i];
+                    auto & result = out[i];
+                    try {
+                        result.ok = smolvla_input::preprocess_rgb(image.data, image.width, image.height,
+                            smolvla_vision::input_size, smolvla_vision::input_size, result.pixels, result.error);
+                    } catch (const std::exception & e) {
+                        result.error = e.what();
+                    }
+                    if (!result.ok) break;
+                }
+                return out;
+            });
+        } catch (const std::system_error &) {
+            // Thread creation failed; use the normal serial path.
+        }
+    }
+    const bool pipelined = pending.valid();
+    for (size_t i = 0; i < images.size(); ++i) {
+        SMOLVLA_PROFILE_SCOPE(i == 0 ? "smolvla.vision.camera0" :
+                              i == 1 ? "smolvla.vision.camera1" : "smolvla.vision.camera2");
         std::vector<float> embeds; int tokens=0,dim=0;
-        if (!state->vision->encode(image.data,image.width,image.height,embeds,tokens,dim,error)) return false;
+        if (pipelined && i > 0) {
+            if (i == 1) {
+                try {
+                    prepared = pending.get();
+                } catch (const std::exception & e) {
+                    error = e.what();
+                    return false;
+                }
+            }
+            auto & frame = prepared[i-1];
+            if (!frame.ok) { error = std::move(frame.error); return false; }
+            if (!state->vision->encode_preprocessed(std::move(frame.pixels),embeds,tokens,dim,error)) return false;
+        } else {
+            const auto & image = images[i];
+            if (!state->vision->encode(image.data,image.width,image.height,embeds,tokens,dim,error)) return false;
+        }
         if (tokens!=64 || dim!=960) { error="unexpected vision output shape"; return false; }
         visual.push_back(std::move(embeds));
     }

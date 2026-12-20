@@ -428,8 +428,11 @@ select their fully staged diagnostic/reference paths. Time embeddings and Euler 
 remain on the CPU; this is not a full ten-step device graph.
 The strict CUDA Idefics3 path also reuses one allocated vision graph for fixed 512×512
 inputs by default; pixels are uploaded and all three cameras are computed every time.
-`SMOLVLA_VISION_REUSE=0` selects the rebuild-per-image comparison path. CPU and ordinary
-CLIP paths retain their existing behavior; Flash Attention remains disabled for SmolVLA.
+With at least two configured host threads, CUDA policy inference overlaps CPU preprocessing
+of the last two cameras with the first encode. GPU encodes still run in camera order.
+`SMOLVLA_VISION_PIPELINE=0` restores serial preprocessing; `SMOLVLA_VISION_REUSE=0`
+independently selects the rebuild-per-image comparison path. CPU and ordinary CLIP paths
+retain their existing behavior; Flash Attention remains disabled for SmolVLA.
 An unavailable CUDA device fails explicitly instead of
 silently falling back to CPU. Preprocessing and staged host transfers remain on
 the CPU. It uses the existing foreground endpoints and does not require a new Web
@@ -821,6 +824,7 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA CUDA Optimization](docs/smolvla-cuda-optimization-plan.md) | Staged optimization plan, correctness gates, and execution results. |
 | [SmolVLA Vision on Jetson Orin](docs/smolvla-orin-vision-optimization.md) | Vision softmax and RGB preprocessing optimizations, latency, and bitwise validation. |
 | [SmolVLA Prefix on Jetson Orin](docs/smolvla-orin-prefix-optimization.md) | CUDA Prefix chain, latency, and bitwise K/V validation. |
+| [SmolVLA Camera Pipeline on Jetson Orin](docs/smolvla-orin-vision-pipeline.md) | Overlap host RGB preprocessing with GPU vision encoding. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |
