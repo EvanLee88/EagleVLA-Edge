@@ -1324,8 +1324,17 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+static bool ggml_cuda_force_f32_out() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_F16_F32_OUT");
+        return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 template<ggml_type compute_type>
-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                         half * f16_output = nullptr) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -1435,17 +1444,16 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         // CUDA_R_32F destination, which keeps the tensor cores but removes that conversion.
         // Enabled by GGML_CUDA_F16_F32_OUT=1 so both paths can be compared with one binary.
         if (!prefer_f32_output) {
-            static const bool force_f32_out = []() {
-                const char * env = std::getenv("GGML_CUDA_F16_F32_OUT");
-                return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
-            }();
-            prefer_f32_output = force_f32_out;
+            prefer_f32_output = ggml_cuda_force_f32_out();
         }
     } else if (compute_type == GGML_TYPE_BF16) {
         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
 
-    if (prefer_f32_output) {
+    if (f16_output) {
+        GGML_ASSERT(compute_type == GGML_TYPE_F16 && !prefer_f32_output && ne12 == 1 && ne13 == 1);
+        dst_ptr = reinterpret_cast<char *>(f16_output);
+    } else if (prefer_f32_output) {
         dst_ptr = (char *) dst_ddf;
         cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
         cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
@@ -1551,7 +1559,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 
     // Convert output back to F32 if needed
-    if (cu_data_type != CUDA_R_32F) {
+    if (!f16_output && cu_data_type != CUDA_R_32F) {
         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
@@ -3315,6 +3323,63 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void orin_vision_ffn_bias_gelu(half * activation, const float * bias) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float x = __half2float(activation[i]) + bias[i % 3072];
+    activation[i] = ggml_cuda_cast<half>(ggml_cuda_op_gelu_single(x));
+}
+
+static bool ggml_cuda_try_orin_vision_ffn(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    if (ggml_cuda_info().devices[ctx.device].cc != 870 || i + 3 >= graph->n_nodes) {
+        return false;
+    }
+    auto * up = graph->nodes[i];
+    auto * add = graph->nodes[i + 1];
+    auto * gelu = graph->nodes[i + 2];
+    auto * down = graph->nodes[i + 3];
+    if (up->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD || gelu->op != GGML_OP_UNARY || down->op != GGML_OP_MUL_MAT ||
+        add->src[0] != up || gelu->src[0] != add || down->src[1] != gelu || ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU ||
+        up->op_params[0] != GGML_PREC_DEFAULT || down->op_params[0] != GGML_PREC_DEFAULT) {
+        return false;
+    }
+    // Only the known two large 2D cuBLAS calls, never the small-N custom GEMM paths.
+    auto match = [](const ggml_tensor * t, ggml_type type, int64_t rows, int64_t cols) {
+        return t && t->type == type && t->ne[0] == rows && t->ne[1] == cols && t->ne[2] == 1 && t->ne[3] == 1 &&
+               ggml_is_contiguous(t);
+    };
+    const auto * bias = add->src[1];
+    if (!match(up->src[0], GGML_TYPE_F16, 768, 3072) || !match(up->src[1], GGML_TYPE_F32, 768, 1024) ||
+        !match(up, GGML_TYPE_F32, 3072, 1024) || !match(bias, GGML_TYPE_F32, 3072, 1) ||
+        !match(add, GGML_TYPE_F32, 3072, 1024) || !match(gelu, GGML_TYPE_F32, 3072, 1024) ||
+        !match(down->src[0], GGML_TYPE_F16, 3072, 768) || !match(down, GGML_TYPE_F32, 768, 1024) ||
+        !ggml_can_fuse_subgraph(graph, i, {GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL_MAT}, {i + 3})) {
+        return false;
+    }
+
+    const char * fuse = getenv("GGML_CUDA_ORIN_VISION_FFN");
+    if ((fuse && strcmp(fuse, "0") == 0) || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") ||
+        ggml_cuda_force_f32_out() || ggml_cuda_lt_enabled()) {
+        return false;
+    }
+
+    // Keep both original GEMMs and the original FP16 output rounding before
+    // adding FP32 bias and evaluating FP32 GELU. The down GEMM still reads FP16.
+    constexpr size_t elements = 3072 * 1024;
+    ggml_cuda_pool_alloc<half> activation(ctx.pool(), elements);
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, up->src[0], up->src[1], up, activation.get());
+    orin_vision_ffn_bias_gelu<<<elements / 256, 256, 0, ctx.stream()>>>(activation.get(), static_cast<const float *>(bias->data));
+    ggml_tensor half_gelu = *gelu;
+    half_gelu.type = GGML_TYPE_F16;
+    half_gelu.data = activation.get();
+    for (auto & nb : half_gelu.nb) {
+        nb /= 2;
+    }
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, down->src[0], &half_gelu, down);
+    return true;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -3324,6 +3389,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_try_orin_vision_ffn(*cuda_ctx, cgraph, i)) {
+        return 3;
+    }
+#endif
 
     // Adjacent allocating ggml_cast calls only, qualified on NVIDIA CC 8.7.
     if (node->op == GGML_OP_CPY && node->type == GGML_TYPE_BF16 &&

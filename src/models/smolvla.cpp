@@ -1104,7 +1104,8 @@ namespace {
 template<class Layer>
 void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * candidate,
                                  Layer * state, ggml_tensor * hidden, size_t prefix_tokens, bool chain = false,
-                                 bool packed_cross = false) {
+                                 bool packed_cross = false, ggml_tensor * shared_positions = nullptr,
+                                 ggml_tensor * shared_mask = nullptr) {
     const size_t kv_tokens = state->cross ? prefix_tokens : prefix_tokens + 50;
     auto retain = [](ggml_tensor * t) {
         // Preserve staged graph boundaries in this combined graph. Keeping
@@ -1118,8 +1119,8 @@ void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * ca
     candidate->prefix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, packed_cross ? 15 : 5, prefix_tokens);
     candidate->prefix_v = packed_cross ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, prefix_tokens, 64, 15) :
                                         ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 5, prefix_tokens);
-    candidate->positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 50);
-    candidate->mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_tokens, 50);
+    candidate->positions = shared_positions ? shared_positions : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 50);
+    candidate->mask = shared_mask ? shared_mask : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_tokens, 50);
     for (auto * input : {candidate->prefix_k, candidate->prefix_v, candidate->positions, candidate->mask}) ggml_set_input(input);
     // INPUT alone does not prevent gallocr freeing/reusing storage after
     // the last consumer. These values are uploaded once per request, so
@@ -1444,7 +1445,11 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                 auto * hidden = combined.hidden;
                 for (size_t i = 0; i < state->layers.size(); ++i) {
                     auto & layer = candidate->layers[i];
-                    build_resident_expert_layer(ctx, &layer, state->layers[i]->state.get(), hidden, mask.size(), true, packed && (i % 2 != 0));
+                    // Each full velocity graph uses only two masks/position vectors.
+                    const auto * shared = complete_step && i >= 2 ? &candidate->layers[i % 2] : nullptr;
+                    build_resident_expert_layer(ctx, &layer, state->layers[i]->state.get(), hidden, mask.size(), true,
+                                               packed && (i % 2 != 0), shared ? shared->positions : nullptr,
+                                               shared ? shared->mask : nullptr);
                     hidden = layer.result;
                     combined.validation = combined.validation ? ggml_add(ctx, combined.validation, layer.validation) : layer.validation;
                 }
@@ -1556,31 +1561,46 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                     ggml_backend_tensor_set(layer.prefix_k, k.data(), 0, k.size() * sizeof(float));
                     ggml_backend_tensor_set(layer.prefix_v, v.data(), 0, v.size() * sizeof(float));
                 }
-                const auto & positions = cross ? work.cross_positions : work.self_positions;
-                const auto & float_mask = cross ? work.cross_float_mask : work.self_float_mask;
-                ggml_backend_tensor_set(layer.positions, positions.data(), 0, positions.size() * sizeof(int32_t));
-                ggml_backend_tensor_set(layer.mask, float_mask.data(), 0, float_mask.size() * sizeof(float));
+                if (!complete_step || i < 2) {
+                    const auto & positions = cross ? work.cross_positions : work.self_positions;
+                    const auto & float_mask = cross ? work.cross_float_mask : work.self_float_mask;
+                    ggml_backend_tensor_set(layer.positions, positions.data(), 0, positions.size() * sizeof(int32_t));
+                    ggml_backend_tensor_set(layer.mask, float_mask.data(), 0, float_mask.size() * sizeof(float));
+                }
                 work.resident_uploaded[i] = true;
             }
             auto & cached = chain_cache->combined;
             if (complete_step) {
                 const auto time_values = action_time_values(time);
-                ggml_backend_tensor_set(chain_cache->actions, current.data(), 0, current.size() * sizeof(float));
-                ggml_backend_tensor_set(chain_cache->time, time_values.data(), 0, time_values.size() * sizeof(float));
-            } else {
-                ggml_backend_tensor_set(cached.hidden, work.suffix.data(), 0, work.suffix.size() * sizeof(float));
+                result.resize(steps * action_dim);
+                float validation = 0.0f;
+                ggml_status status;
+                {
+                    // Keep host inputs and output targets valid and the shared
+                    // CUDA stream locked until this velocity step completes.
+                    std::lock_guard<std::mutex> lock(cached.runtime.backends->mutex);
+                    auto * gpu = cached.runtime.backends->cuda.get();
+                    auto * sched = cached.runtime.sched.get();
+                    ggml_backend_tensor_set_async(gpu, chain_cache->actions, current.data(), 0, current.size() * sizeof(float));
+                    ggml_backend_tensor_set_async(gpu, chain_cache->time, time_values.data(), 0, time_values.size() * sizeof(float));
+                    status = ggml_backend_sched_graph_compute_async(sched, cached.graph);
+                    if (status == GGML_STATUS_SUCCESS) {
+                        ggml_backend_tensor_get_async(gpu, cached.validation, &validation, 0, sizeof(validation));
+                        ggml_backend_tensor_get_async(gpu, cached.result, result.data(), 0, result.size() * sizeof(float));
+                    }
+                    ggml_backend_sched_synchronize(sched);
+                }
+                if (status != GGML_STATUS_SUCCESS) { chain_cache.reset(); err = "expert chain/step graph failed"; return false; }
+                if (!std::isfinite(validation)) { err = "non-finite expert chain/step intermediate"; return false; }
+                return true;
             }
+            ggml_backend_tensor_set(cached.hidden, work.suffix.data(), 0, work.suffix.size() * sizeof(float));
             if (cached.runtime.compute(cached.graph) != GGML_STATUS_SUCCESS) {
                 chain_cache.reset(); err = "expert chain/step graph failed"; return false;
             }
             float validation = 0.0f;
             ggml_backend_tensor_get(cached.validation, &validation, 0, sizeof(validation));
             if (!std::isfinite(validation)) { err = "non-finite expert chain/step intermediate"; return false; }
-            if (complete_step) {
-                result.resize(steps * action_dim);
-                ggml_backend_tensor_get(cached.result, result.data(), 0, result.size() * sizeof(float));
-                return true;
-            }
             work.hidden.resize(50 * 720);
             ggml_backend_tensor_get(cached.result, work.hidden.data(), 0, work.hidden.size() * sizeof(float));
         } else {
