@@ -418,8 +418,9 @@ chunk. The default follows the build: `GGML_CUDA=ON` selects CUDA for vision,
 prefix and action expert graphs; a CPU-only build selects CPU. No SmolVLA-specific
 build flag or runtime environment variable is required. Use `SMOLVLA_BACKEND=cpu`
 to override a CUDA build, or `SMOLVLA_DEVICE` to select a device other than `CUDA0`.
-CUDA uses resident Prefix layer graphs and a complete Expert velocity-step graph by default
+CUDA uses a single resident Prefix layer-chain graph and a complete Expert velocity-step graph by default
 (action/time encode, 16 Expert layers, final normalization and velocity projection).
+`SMOLVLA_PREFIX_CHAIN=0` restores the previous single-layer resident graphs.
 `SMOLVLA_EXPERT_STEP=0` selects the 16-layer-chain comparison path;
 `SMOLVLA_EXPERT_CHAIN=0` selects single-layer Expert graphs, overriding the step selection.
 `SMOLVLA_PREFIX_RESIDENT=0` and `SMOLVLA_EXPERT_RESIDENT=0` independently
@@ -818,7 +819,8 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA Conversion and Usage](docs/smolvla-adaptation-status.md) | Convert SmolVLA and use the CPU/CUDA foreground server. |
 | [SmolVLA CUDA Profiling](docs/smolvla-cuda-profiling.md) | Completed stage timings, validation boundaries, and measured baselines. |
 | [SmolVLA CUDA Optimization](docs/smolvla-cuda-optimization-plan.md) | Staged optimization plan, correctness gates, and execution results. |
-| [SmolVLA on Jetson Orin](docs/smolvla-orin-vision-optimization.md) | Vision softmax and RGB preprocessing optimizations, latency, and bitwise validation. |
+| [SmolVLA Vision on Jetson Orin](docs/smolvla-orin-vision-optimization.md) | Vision softmax and RGB preprocessing optimizations, latency, and bitwise validation. |
+| [SmolVLA Prefix on Jetson Orin](docs/smolvla-orin-prefix-optimization.md) | CUDA Prefix chain, latency, and bitwise K/V validation. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |

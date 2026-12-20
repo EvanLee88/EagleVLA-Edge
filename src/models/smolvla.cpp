@@ -1525,6 +1525,109 @@ void unpermute(float * data, size_t tokens, size_t heads) {
     }
 }
 float bf16(float x) { return ggml_bf16_to_fp32(ggml_fp32_to_bf16(x)); }
+struct prefix_layer_outputs {
+    ggml_tensor * hidden = nullptr;
+    ggml_tensor * key = nullptr;
+    ggml_tensor * value = nullptr;
+    ggml_tensor * validation = nullptr;
+};
+
+// Both CUDA paths must preserve the same former staged boundaries and casts.
+prefix_layer_outputs build_resident_prefix_layer(ggml_context * ctx, const layer_weights & w,
+                                                ggml_tensor * input, ggml_tensor * positions,
+                                                ggml_tensor * mask, size_t n, int l) {
+    prefix_layer_outputs result;
+    auto retain=[](ggml_tensor * t) {
+        // A view alone does not protect its allocation root from
+        // reuse/in-place consumers at a former staged boundary.
+        ggml_set_output(t);
+        while (t->view_src) { t=t->view_src; ggml_set_output(t); }
+    };
+    auto round=[&](ggml_tensor * t) { return ggml_cast(ctx,ggml_cast(ctx,t,GGML_TYPE_BF16),GGML_TYPE_F32); };
+    auto validate=[&](ggml_tensor * t) {
+        // Diagnostic only: finite -> zero, NaN/Inf -> NaN. Retain
+        // staged finite checks without copying intermediates out.
+        auto * probe=ggml_sum(ctx,ggml_scale(ctx,t,0.0f));
+        result.validation=result.validation ? ggml_add(ctx,result.validation,probe) : probe;
+    };
+    auto rope=[&](ggml_tensor * t, int64_t heads) {
+        retain(t); validate(t);
+        // Converter interleaves Q/K pairs. [2,32,heads,n] ->
+        // [32,2,heads,n] restores the canonical split-half layout.
+        t=ggml_reshape_4d(ctx,t,2,32,heads,n);
+        t=ggml_cont(ctx,ggml_permute(ctx,t,1,0,2,3));
+        t=ggml_reshape_3d(ctx,t,64,heads,n);
+        retain(t);
+        t=ggml_rope_ext(ctx,t,positions,nullptr,64,GGML_ROPE_TYPE_NEOX,
+                        0,10000.0f,1.0f,0.0f,1.0f,0.0f,0.0f);
+        retain(t);
+        t=round(t); retain(t);
+        return t;
+    };
+    auto * norm=ggml_rms_norm(ctx,input,1e-5f);
+    if (l>0) norm=round(norm);
+    norm=round(ggml_mul(ctx,norm,vector_weight(ctx,w.norm)));
+    auto * k=rope(round(ggml_mul_mat(ctx,w.k,norm)),5);
+    auto * v=round(ggml_mul_mat(ctx,w.v,norm));
+    retain(v); validate(k); validate(v);
+    result.key=k; result.value=v;
+    if (l+1<layers) {
+        auto * q=rope(round(ggml_mul_mat(ctx,w.q,norm)),15);
+        validate(q);
+        auto expand=[&](ggml_tensor * t) {
+            t=ggml_reshape_4d(ctx,t,64,1,5,n);
+            t=ggml_repeat_4d(ctx,t,64,3,5,n);
+            t=ggml_reshape_3d(ctx,t,64,15,n);
+            retain(t);
+            return t;
+        };
+        k=expand(k); v=expand(v);
+        auto * qp=ggml_permute(ctx,q,0,2,1,3);
+        auto * kp=ggml_permute(ctx,k,0,2,1,3);
+        auto * vp=ggml_cont(ctx,ggml_permute(ctx,v,1,2,0,3));
+        auto * scores=ggml_mul_mat(ctx,kp,qp);
+        auto * probabilities=round(ggml_soft_max_ext(ctx,scores,mask,0.125f,0.0f));
+        auto * attn=ggml_mul_mat(ctx,vp,probabilities);
+        attn=ggml_cont_2d(ctx,ggml_permute(ctx,attn,0,2,1,3),960,n);
+        retain(attn);
+        attn=round(attn); retain(attn);
+        // The residual/MLP order is exactly the staged graph's.
+        auto * residual=round(ggml_add(ctx,round(ggml_mul_mat(ctx,w.out,attn)),input));
+        auto * z=round(ggml_rms_norm(ctx,residual,1e-5f));
+        z=round(ggml_mul(ctx,z,vector_weight(ctx,w.ffn_norm)));
+        auto * gate=round(ggml_mul_mat(ctx,w.gate,z));
+        auto * up=round(ggml_mul_mat(ctx,w.up,z));
+        auto * inner=round(ggml_mul(ctx,round(ggml_silu(ctx,gate)),up));
+        result.hidden=round(ggml_add(ctx,round(ggml_mul_mat(ctx,w.down,inner)),residual));
+        ggml_set_output(result.hidden);
+    }
+    // Layer 15 computes only canonical K/V (no Q/attention/MLP).
+    ggml_set_output(result.key); ggml_set_output(result.value);
+    ggml_set_output(result.validation);
+    return result;
+}
+
+void append_prefix_layer(ggml_cgraph * graph, const prefix_layer_outputs & layer) {
+    if (layer.hidden) ggml_build_forward_expand(graph,layer.hidden);
+    ggml_build_forward_expand(graph,layer.key);
+    ggml_build_forward_expand(graph,layer.value);
+    ggml_build_forward_expand(graph,layer.validation);
+}
+
+struct resident_prefix_chain {
+    static constexpr size_t graph_size = 4096;
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
+        ggml_init({graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size,false),nullptr,true}),
+        ggml_free};
+    graph_scheduler runtime;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * input = nullptr;
+    ggml_tensor * positions = nullptr;
+    ggml_tensor * mask = nullptr;
+    prefix_layer_outputs layer[layers];
+    resident_prefix_chain(int threads, const smolvla_backend_options & backend) : runtime(threads,backend,graph_size) {}
+};
+
 }
 struct smolvla_prefix::impl {
     ggml_context * weights = nullptr;
@@ -1556,9 +1659,11 @@ struct smolvla_prefix::impl {
     std::unique_ptr<cached_graph> qkv[layers];
     std::unique_ptr<cached_graph> residual[layers];
     std::unique_ptr<cached_graph> resident[layers];
+    std::unique_ptr<resident_prefix_chain> chain;
     size_t forward_n = 0;
     ~impl() {
         embedding.reset();
+        chain.reset();
         for (int i = 0; i < layers; ++i) { qkv[i].reset(); residual[i].reset(); resident[i].reset(); }
         buffer.reset();
         if (weights) ggml_free(weights);
@@ -1713,6 +1818,7 @@ bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vecto
     if(!n || n>1024 || prefix.size()!=n*960 || mask.size()!=n*n) { error="invalid prefix input shape"; return false; }
     for(float x:prefix) if(!std::isfinite(x)) { error="non-finite prefix"; return false; }
     if (state->forward_n != n) {
+        state->chain.reset();
         for (int i=0; i<layers; ++i) { state->qkv[i].reset(); state->residual[i].reset(); state->resident[i].reset(); }
         state->forward_n=n;
     }
@@ -1730,6 +1836,65 @@ bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vecto
             float_mask[i] = mask[i] ? 0.0f : -std::numeric_limits<float>::max();
         }
     }
+    const char * chain_mode=std::getenv("SMOLVLA_PREFIX_CHAIN");
+    if (resident && (!chain_mode || std::strcmp(chain_mode,"1")==0)) {
+        if (!state->chain) {
+            auto candidate=std::make_unique<resident_prefix_chain>(state->threads,state->backend);
+            auto * ctx=candidate->ctx.get();
+            if (!ctx || !candidate->runtime.sched) { error="cannot initialize resident prefix chain"; return false; }
+            candidate->input=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,960,n);
+            candidate->positions=ggml_new_tensor_1d(ctx,GGML_TYPE_I32,n);
+            candidate->mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,n,n);
+            ggml_set_input(candidate->input);
+            ggml_set_input(candidate->positions);
+            ggml_set_input(candidate->mask);
+            candidate->graph=ggml_new_graph_custom(ctx,resident_prefix_chain::graph_size,false);
+            auto * current=candidate->input;
+            for (int l=0;l<layers;++l) {
+                auto & layer=candidate->layer[l];
+                layer=build_resident_prefix_layer(ctx,state->w[l],current,candidate->positions,candidate->mask,n,l);
+                append_prefix_layer(candidate->graph,layer);
+                current=layer.hidden;
+            }
+            if (!candidate->runtime.allocate(candidate->graph)) { error="cannot allocate resident prefix chain"; return false; }
+            std::fprintf(stderr,"SmolVLA prefix resident chain layers=%d prefix_tokens=%zu scheduler_cuda_buffer_bytes=%zu\n",
+                         layers,n,ggml_backend_sched_get_buffer_size(candidate->runtime.sched.get(),candidate->runtime.backends->cuda.get()));
+            state->chain=std::move(candidate);
+        }
+        auto & cache=*state->chain;
+        std::vector<std::vector<float>> next_keys(layers,std::vector<float>(n*320));
+        std::vector<std::vector<float>> next_values(layers,std::vector<float>(n*320));
+        float validation[layers]={};
+        ggml_status status;
+        {
+            // All work uses the strict CUDA backend's main stream. Keep host
+            // buffers alive and hold the shared backend lock until it drains.
+            std::lock_guard<std::mutex> lock(cache.runtime.backends->mutex);
+            auto * gpu=cache.runtime.backends->cuda.get();
+            auto * sched=cache.runtime.sched.get();
+            ggml_backend_tensor_set_async(gpu,cache.input,prefix.data(),0,ggml_nbytes(cache.input));
+            ggml_backend_tensor_set_async(gpu,cache.positions,positions.data(),0,ggml_nbytes(cache.positions));
+            ggml_backend_tensor_set_async(gpu,cache.mask,float_mask.data(),0,ggml_nbytes(cache.mask));
+            status=ggml_backend_sched_graph_compute_async(sched,cache.graph);
+            if (status==GGML_STATUS_SUCCESS) {
+                for (int l=0;l<layers;++l) {
+                    const auto & layer=cache.layer[l];
+                    ggml_backend_tensor_get_async(gpu,layer.validation,&validation[l],0,sizeof(float));
+                    ggml_backend_tensor_get_async(gpu,layer.key,next_keys[l].data(),0,n*320*sizeof(float));
+                    ggml_backend_tensor_get_async(gpu,layer.value,next_values[l].data(),0,n*320*sizeof(float));
+                }
+            }
+            ggml_backend_sched_synchronize(sched);
+        }
+        if (status!=GGML_STATUS_SUCCESS) {
+            state->chain.reset(); error="resident prefix chain failed"; return false;
+        }
+        for (float v:validation) {
+            if (!std::isfinite(v)) { error="non-finite resident prefix intermediate"; return false; }
+        }
+        keys.swap(next_keys); values.swap(next_values);
+        return true;
+    }
     std::vector<float> hidden=prefix;
     std::vector<std::vector<float>> next_keys, next_values;
     for(int l=0;l<layers;++l) {
@@ -1741,83 +1906,20 @@ bool smolvla_prefix::forward(const std::vector<float> & prefix, const std::vecto
                 cache->ctx.reset(ggml_init({1024*1024,nullptr,true}));
                 if (!cache->ctx || !cache->runtime.sched) { error="cannot initialize resident prefix graph"; return false; }
                 auto * ctx=cache->ctx.get();
-                auto retain=[](ggml_tensor * t) {
-                    // A view alone does not protect its allocation root from
-                    // reuse/in-place consumers at a former staged boundary.
-                    ggml_set_output(t);
-                    while (t->view_src) { t=t->view_src; ggml_set_output(t); }
-                };
-                auto round=[&](ggml_tensor * t) { return ggml_cast(ctx,ggml_cast(ctx,t,GGML_TYPE_BF16),GGML_TYPE_F32); };
-                auto validate=[&](ggml_tensor * t) {
-                    // Diagnostic only: finite -> zero, NaN/Inf -> NaN. Retain
-                    // staged finite checks without copying intermediates out.
-                    auto * probe=ggml_sum(ctx,ggml_scale(ctx,t,0.0f));
-                    cache->validation=cache->validation ? ggml_add(ctx,cache->validation,probe) : probe;
-                };
                 cache->input=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,960,n);
                 cache->positions=ggml_new_tensor_1d(ctx,GGML_TYPE_I32,n);
                 ggml_set_input(cache->input); ggml_set_input(cache->positions);
-                auto rope=[&](ggml_tensor * t, int64_t heads) {
-                    retain(t); validate(t);
-                    // Converter interleaves Q/K pairs. [2,32,heads,n] ->
-                    // [32,2,heads,n] restores the canonical split-half layout.
-                    t=ggml_reshape_4d(ctx,t,2,32,heads,n);
-                    t=ggml_cont(ctx,ggml_permute(ctx,t,1,0,2,3));
-                    t=ggml_reshape_3d(ctx,t,64,heads,n);
-                    retain(t);
-                    t=ggml_rope_ext(ctx,t,cache->positions,nullptr,64,GGML_ROPE_TYPE_NEOX,
-                                    0,10000.0f,1.0f,0.0f,1.0f,0.0f,0.0f);
-                    retain(t);
-                    t=round(t); retain(t);
-                    return t;
-                };
-                auto * norm=ggml_rms_norm(ctx,cache->input,1e-5f);
-                if (l>0) norm=round(norm);
-                norm=round(ggml_mul(ctx,norm,vector_weight(ctx,w.norm)));
-                auto * k=rope(round(ggml_mul_mat(ctx,w.k,norm)),5);
-                auto * v=round(ggml_mul_mat(ctx,w.v,norm));
-                retain(v); validate(k); validate(v);
-                cache->output2=k; cache->output3=v;
                 if (l+1<layers) {
-                    auto * q=rope(round(ggml_mul_mat(ctx,w.q,norm)),15);
-                    validate(q);
-                    auto expand=[&](ggml_tensor * t) {
-                        t=ggml_reshape_4d(ctx,t,64,1,5,n);
-                        t=ggml_repeat_4d(ctx,t,64,3,5,n);
-                        t=ggml_reshape_3d(ctx,t,64,15,n);
-                        retain(t);
-                        return t;
-                    };
-                    k=expand(k); v=expand(v);
                     cache->mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,n,n);
                     ggml_set_input(cache->mask);
-                    auto * qp=ggml_permute(ctx,q,0,2,1,3);
-                    auto * kp=ggml_permute(ctx,k,0,2,1,3);
-                    auto * vp=ggml_cont(ctx,ggml_permute(ctx,v,1,2,0,3));
-                    auto * scores=ggml_mul_mat(ctx,kp,qp);
-                    auto * probabilities=round(ggml_soft_max_ext(ctx,scores,cache->mask,0.125f,0.0f));
-                    auto * attn=ggml_mul_mat(ctx,vp,probabilities);
-                    attn=ggml_cont_2d(ctx,ggml_permute(ctx,attn,0,2,1,3),960,n);
-                    retain(attn);
-                    attn=round(attn); retain(attn);
-                    // The residual/MLP order is exactly the staged graph's.
-                    auto * residual=round(ggml_add(ctx,round(ggml_mul_mat(ctx,w.out,attn)),cache->input));
-                    auto * z=round(ggml_rms_norm(ctx,residual,1e-5f));
-                    z=round(ggml_mul(ctx,z,vector_weight(ctx,w.ffn_norm)));
-                    auto * gate=round(ggml_mul_mat(ctx,w.gate,z));
-                    auto * up=round(ggml_mul_mat(ctx,w.up,z));
-                    auto * inner=round(ggml_mul(ctx,round(ggml_silu(ctx,gate)),up));
-                    cache->output=round(ggml_add(ctx,round(ggml_mul_mat(ctx,w.down,inner)),residual));
-                    ggml_set_output(cache->output);
                 }
-                // Layer 15 computes only canonical K/V (no Q/attention/MLP).
-                ggml_set_output(cache->output2); ggml_set_output(cache->output3);
-                ggml_set_output(cache->validation);
+                const auto layer=build_resident_prefix_layer(ctx,w,cache->input,cache->positions,cache->mask,n,l);
+                cache->output=layer.hidden;
+                cache->output2=layer.key;
+                cache->output3=layer.value;
+                cache->validation=layer.validation;
                 cache->graph=ggml_new_graph(ctx);
-                if (cache->output) ggml_build_forward_expand(cache->graph,cache->output);
-                ggml_build_forward_expand(cache->graph,cache->output2);
-                ggml_build_forward_expand(cache->graph,cache->output3);
-                ggml_build_forward_expand(cache->graph,cache->validation);
+                append_prefix_layer(cache->graph,layer);
                 if (!cache->runtime.allocate(cache->graph)) { error="cannot allocate resident prefix scheduler graph"; return false; }
                 cache->n=n; state->resident[l]=std::move(cache);
             }
