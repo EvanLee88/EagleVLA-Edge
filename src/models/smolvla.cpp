@@ -269,6 +269,21 @@ ggml_tensor * build_expert_norm(ggml_context * ctx, ggml_tensor * const * weight
 ggml_tensor * build_velocity_projection(ggml_context * ctx, ggml_tensor * const * weights, ggml_tensor * input) {
     return ggml_add(ctx, ggml_mul_mat(ctx, weights[6], input), vector_weight(ctx, weights[7]));
 }
+ggml_tensor * finite_probe(ggml_context * ctx, ggml_tensor * src) {
+    auto * scaled = ggml_scale(ctx, src, 0.0f);
+    ggml_set_name(scaled, "smolvla.probe.scale");
+    auto * flag = ggml_sum(ctx, scaled);
+    ggml_set_name(flag, "smolvla.probe.sum");
+    return flag;
+}
+
+ggml_tensor * merge_probes(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b) {
+    if (!a) return b;
+    auto * merged = ggml_add(ctx, a, b);
+    ggml_set_name(merged, "smolvla.probe.add");
+    return merged;
+}
+
 std::vector<float> action_time_values(float time) {
     // Preserve host double trig and the original F32 conversion, not device trig.
     std::vector<float> values(hidden * steps);
@@ -1137,8 +1152,8 @@ void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * ca
     // zero-scale shortcut; SUM propagates the poison. The aggregate alone
     // is read back, and never feeds the model. Keep this output explicit.
     auto validate = [&](ggml_tensor * t) {
-        auto * probe = ggml_sum(ctx, ggml_scale(ctx, t, 0.0f));
-        candidate->validation = candidate->validation ? ggml_add(ctx, candidate->validation, probe) : probe;
+        auto * probe = finite_probe(ctx, t);
+        candidate->validation = merge_probes(ctx, candidate->validation, probe);
     };
     // The host loop previously checked every layer input and final norm input.
     if (chain) validate(candidate->hidden);
@@ -1451,7 +1466,7 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                                                packed && (i % 2 != 0), shared ? shared->positions : nullptr,
                                                shared ? shared->mask : nullptr);
                     hidden = layer.result;
-                    combined.validation = combined.validation ? ggml_add(ctx, combined.validation, layer.validation) : layer.validation;
+                    combined.validation = merge_probes(ctx, combined.validation, layer.validation);
                 }
                 combined.result = hidden;
                 if (complete_step) {
@@ -1460,7 +1475,7 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                     // project_velocity checks every normalized element; Euler checks
                     // every velocity. Keep both probes device-side as well.
                     auto validate = [&](ggml_tensor * t) {
-                        combined.validation = ggml_add(ctx, combined.validation, ggml_sum(ctx, ggml_scale(ctx, t, 0.0f)));
+                        combined.validation = merge_probes(ctx, combined.validation, finite_probe(ctx, t));
                     };
                     validate(normalized);
                     combined.result = build_velocity_projection(ctx, weights, normalized);
@@ -1506,8 +1521,8 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                             // Retain the original F32 projection and test it before
                             // use; the subsequent layout ops only copy its values.
                             ggml_set_output(projected);
-                            auto * probe = ggml_sum(ctx, ggml_scale(ctx, projected, 0.0f));
-                            candidate->validation = candidate->validation ? ggml_add(ctx, candidate->validation, probe) : probe;
+                            auto * probe = finite_probe(ctx, projected);
+                            candidate->validation = merge_probes(ctx, candidate->validation, probe);
                             auto * kv = expert_expand_gqa(ctx, projected, tokens);
                             if (j) kv = ggml_cont(ctx, ggml_permute(ctx, kv, 1, 2, 0, 3));
                             for (auto * t = kv; t; t = t->view_src) ggml_set_output(t);
@@ -1661,8 +1676,8 @@ prefix_layer_outputs build_resident_prefix_layer(ggml_context * ctx, const layer
     auto validate=[&](ggml_tensor * t) {
         // Diagnostic only: finite -> zero, NaN/Inf -> NaN. Retain
         // staged finite checks without copying intermediates out.
-        auto * probe=ggml_sum(ctx,ggml_scale(ctx,t,0.0f));
-        result.validation=result.validation ? ggml_add(ctx,result.validation,probe) : probe;
+        auto * probe=finite_probe(ctx, t);
+        result.validation=merge_probes(ctx, result.validation, probe);
     };
     auto rope=[&](ggml_tensor * t, int64_t heads) {
         retain(t); validate(t);

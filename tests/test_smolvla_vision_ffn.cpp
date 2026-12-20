@@ -18,6 +18,7 @@ int main() {
     auto * wu = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, hidden, inner);
     auto * wd = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, inner, hidden);
     auto * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, inner);
+    auto * down_bias = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, hidden);
     auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hidden, tokens);
     ggml_set_input(x);
     ggml_cgraph * graphs[2];
@@ -26,7 +27,9 @@ int main() {
         auto * up = ggml_mul_mat(ctx.get(), wu, x);
         // Give the original F32 intermediate external observability in the oracle.
         if (i == 0) ggml_set_output(up);
-        outputs[i] = ggml_mul_mat(ctx.get(), wd, ggml_gelu(ctx.get(), ggml_add(ctx.get(), up, b)));
+        auto * down = ggml_mul_mat(ctx.get(), wd, ggml_gelu(ctx.get(), ggml_add(ctx.get(), up, b)));
+        if (i == 0) ggml_set_output(down);
+        outputs[i] = ggml_add(ctx.get(), down, down_bias);
         ggml_set_output(outputs[i]);
         graphs[i] = ggml_new_graph(ctx.get());
         ggml_build_forward_expand(graphs[i], outputs[i]);
@@ -44,6 +47,9 @@ int main() {
     std::vector<float> bias(inner), input(hidden*tokens), expect(input.size()), got(input.size());
     for (auto & v : bias) v = sample();
     ggml_backend_tensor_set(b, bias.data(), 0, bias.size() * sizeof(float));
+    std::vector<float> final_bias(hidden);
+    for (auto & v : final_bias) v = sample();
+    ggml_backend_tensor_set(down_bias, final_bias.data(), 0, final_bias.size() * sizeof(float));
     for (int replay = 0; replay < 5; ++replay) {
         for (auto & v : input) v = sample() * float(replay + 1);
         ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(float));

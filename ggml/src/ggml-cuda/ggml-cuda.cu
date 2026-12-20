@@ -3330,7 +3330,45 @@ static __global__ void orin_vision_ffn_bias_gelu(half * activation, const float 
     activation[i] = ggml_cuda_cast<half>(ggml_cuda_op_gelu_single(x));
 }
 
-static bool ggml_cuda_try_orin_vision_ffn(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+static __global__ void orin_vision_gemm_bias(const half * src, const float * bias, float * dst) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    dst[i] = __half2float(src[i]) + bias[i % 768];
+}
+
+static bool orin_vision_ffn_match(const ggml_tensor * t, ggml_type type, int64_t rows, int64_t cols) {
+    return t && t->type == type && t->ne[0] == rows && t->ne[1] == cols && t->ne[2] == 1 && t->ne[3] == 1 &&
+           ggml_is_contiguous(t);
+}
+
+static bool orin_vision_can_fuse_bias() {
+    const char * fuse = getenv("GGML_CUDA_ORIN_VISION_BIAS");
+    return !(fuse && strcmp(fuse, "0") == 0);
+}
+
+static bool ggml_cuda_try_orin_vision_bias(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    if (ggml_cuda_info().devices[ctx.device].cc != 870 || i + 1 >= graph->n_nodes) return false;
+    auto * mm = graph->nodes[i];
+    auto * add = graph->nodes[i + 1];
+    if (mm->op != GGML_OP_MUL_MAT || mm->op_params[0] != GGML_PREC_DEFAULT || add->op != GGML_OP_ADD || add->src[0] != mm) return false;
+    auto match = orin_vision_ffn_match;
+    const int64_t in = mm->src[0]->ne[0];
+    if ((in != 768 && in != 3072) || !match(mm->src[0], GGML_TYPE_F16, in, 768) ||
+        !match(mm->src[1], GGML_TYPE_F32, in, 1024) || !match(mm, GGML_TYPE_F32, 768, 1024) ||
+        !match(add->src[1], GGML_TYPE_F32, 768, 1) || !match(add, GGML_TYPE_F32, 768, 1024) ||
+        !ggml_can_fuse_subgraph(graph, i, {GGML_OP_MUL_MAT, GGML_OP_ADD}, {i + 1}) ||
+        !orin_vision_can_fuse_bias() || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") ||
+        ggml_cuda_force_f32_out() || ggml_cuda_lt_enabled()) return false;
+    const auto b = reinterpret_cast<uintptr_t>(add->src[1]->data), d = reinterpret_cast<uintptr_t>(add->data);
+    if (b <= d ? d - b < ggml_nbytes(add->src[1]) : b - d < ggml_nbytes(add)) return false;
+    constexpr unsigned elements = 768 * 1024;
+    ggml_cuda_pool_alloc<half> temp(ctx.pool(), elements);
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, mm->src[0], mm->src[1], mm, temp.get());
+    orin_vision_gemm_bias<<<elements / 256, 256, 0, ctx.stream()>>>(temp.get(),
+            static_cast<const float *>(add->src[1]->data), static_cast<float *>(add->data));
+    return true;
+}
+
+static int ggml_cuda_try_orin_vision_ffn(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
     if (ggml_cuda_info().devices[ctx.device].cc != 870 || i + 3 >= graph->n_nodes) {
         return false;
     }
@@ -3344,10 +3382,7 @@ static bool ggml_cuda_try_orin_vision_ffn(ggml_backend_cuda_context & ctx, ggml_
         return false;
     }
     // Only the known two large 2D cuBLAS calls, never the small-N custom GEMM paths.
-    auto match = [](const ggml_tensor * t, ggml_type type, int64_t rows, int64_t cols) {
-        return t && t->type == type && t->ne[0] == rows && t->ne[1] == cols && t->ne[2] == 1 && t->ne[3] == 1 &&
-               ggml_is_contiguous(t);
-    };
+    auto match = orin_vision_ffn_match;
     const auto * bias = add->src[1];
     if (!match(up->src[0], GGML_TYPE_F16, 768, 3072) || !match(up->src[1], GGML_TYPE_F32, 768, 1024) ||
         !match(up, GGML_TYPE_F32, 3072, 1024) || !match(bias, GGML_TYPE_F32, 3072, 1) ||
@@ -3375,8 +3410,220 @@ static bool ggml_cuda_try_orin_vision_ffn(ggml_backend_cuda_context & ctx, ggml_
     for (auto & nb : half_gelu.nb) {
         nb /= 2;
     }
+    auto * down_bias = i + 4 < graph->n_nodes ? graph->nodes[i + 4] : nullptr;
+    if (down_bias && down_bias->op == GGML_OP_ADD && down_bias->src[0] == down &&
+        match(down_bias->src[1], GGML_TYPE_F32, 768, 1) && match(down_bias, GGML_TYPE_F32, 768, 1024) &&
+        orin_vision_can_fuse_bias() && ggml_can_fuse_subgraph(graph, i, {GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY,
+                                                                       GGML_OP_MUL_MAT, GGML_OP_ADD}, {i + 4})) {
+        const auto b = reinterpret_cast<uintptr_t>(down_bias->src[1]->data), d = reinterpret_cast<uintptr_t>(down_bias->data);
+        if (b <= d ? d - b >= ggml_nbytes(down_bias->src[1]) : b - d >= ggml_nbytes(down_bias)) {
+            constexpr unsigned output_elements = 768 * 1024;
+            ggml_cuda_pool_alloc<half> temp(ctx.pool(), output_elements);
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, down->src[0], &half_gelu, down, temp.get());
+            orin_vision_gemm_bias<<<output_elements / 256, 256, 0, ctx.stream()>>>(temp.get(),
+                    static_cast<const float *>(down_bias->src[1]->data), static_cast<float *>(down_bias->data));
+            return 4;
+        }
+    }
     ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, down->src[0], &half_gelu, down);
-    return true;
+    return 3;
+}
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+namespace {
+constexpr int probe_max_nodes = 30;
+struct probe_sources {
+    const float * data[probe_max_nodes];
+    unsigned lengths[probe_max_nodes];
+};
+}
+
+static __global__ void orin_smolvla_probe_scan(probe_sources sources, unsigned * flag) {
+    const float * x = sources.data[blockIdx.y];
+    const unsigned n = sources.lengths[blockIdx.y];
+    unsigned bad = 0;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const unsigned bits = __float_as_uint(x[i]);
+        bad |= ((bits & 0x7f800000u) == 0x7f800000u);
+    }
+    if (__syncthreads_or(bad != 0) && threadIdx.x == 0) atomicOr(flag, 0x7fc00000u);
+}
+
+static bool is_smolvla_probe_scalar(const ggml_tensor * node) {
+    return node && node->type == GGML_TYPE_F32 && ggml_is_scalar(node) &&
+        ((node->op == GGML_OP_SUM && strcmp(node->name, "smolvla.probe.sum") == 0) ||
+         (node->op == GGML_OP_ADD && strcmp(node->name, "smolvla.probe.add") == 0));
+}
+
+static int ggml_cuda_try_smolvla_probes(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int first) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_SMOLVLA_GROUP_PROBES");
+        return !env || strcmp(env, "0") != 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != 870) return 0;
+    enum ggml_op ops[probe_max_nodes];
+    int count = 0;
+    auto * start = graph->nodes[first];
+    if (strcmp(start->name, "smolvla.probe.scale") != 0) return 0;
+    for (; count < probe_max_nodes && first + count < graph->n_nodes; ++count) {
+        const auto * node = graph->nodes[first + count];
+        if (!(node->op == GGML_OP_SCALE && strcmp(node->name, "smolvla.probe.scale") == 0) &&
+            !is_smolvla_probe_scalar(node)) break;
+        ops[count] = node->op;
+        if (is_smolvla_probe_scalar(node) && (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            ++count;
+            break;
+        }
+    }
+    // Select a closed run ending in a scalar. All non-root results must be
+    // private to this group, even if the graph grows extra consumers later.
+    for (; count >= 5; --count) {
+        const int last = first + count - 1;
+        auto * result = graph->nodes[last];
+        if (!is_smolvla_probe_scalar(result) || result->view_src ||
+            !ggml_can_fuse_subgraph(graph, first, count, ops, &last, 1)) continue;
+        probe_sources inputs{};
+        unsigned ninputs = 0, maxsize = 0;
+        bool seen[probe_max_nodes] = {};
+        bool ok = true;
+        auto collect = [&](auto && self, const ggml_tensor * node, bool scale_input) -> void {
+            if (!ok || !node) { ok = false; return; }
+            int k = 0;
+            for (; k < count; ++k) if (graph->nodes[first + k] == node) break;
+            if (k == count) {
+                // A previous group scalar is also a finite-only input.
+                if ((!scale_input && !is_smolvla_probe_scalar(node)) || !ggml_is_contiguous(node) ||
+                    node->type != GGML_TYPE_F32 || ggml_nelements(node) <= 0 || ggml_nelements(node) > INT_MAX ||
+                    ninputs == probe_max_nodes) { ok = false; return; }
+                const auto x = reinterpret_cast<uintptr_t>(node->data), y = reinterpret_cast<uintptr_t>(result->data);
+                if (x <= y ? y - x < ggml_nbytes(node) : x - y < sizeof(float)) { ok = false; return; }
+                inputs.data[ninputs] = static_cast<const float *>(node->data);
+                inputs.lengths[ninputs++] = (unsigned) ggml_nelements(node);
+                maxsize = std::max(maxsize, (unsigned) ggml_nelements(node));
+                return;
+            }
+            if (scale_input || seen[k]) { ok = false; return; }
+            seen[k] = true;
+            if (node->op == GGML_OP_SCALE) {
+                if (ggml_get_op_params_f32(node, 0) != 0.0f || ggml_get_op_params_f32(node, 1) != 0.0f) { ok = false; return; }
+                self(self, node->src[0], true);
+            } else if (node->op == GGML_OP_SUM && node->src[0] && node->src[0]->op == GGML_OP_SCALE) {
+                self(self, node->src[0], false);
+            } else if (node->op == GGML_OP_ADD) {
+                self(self, node->src[0], false);
+                self(self, node->src[1], false);
+            } else {
+                ok = false;
+            }
+        };
+        collect(collect, result, false);
+        if (!ok || ninputs < 2 || !std::all_of(seen, seen + count, [](bool v) { return v; })) continue;
+        auto * flag = static_cast<unsigned *>(result->data);
+        cudaStream_t stream = ctx.stream();
+        CUDA_CHECK(cudaMemsetAsync(flag, 0, sizeof(unsigned), stream));
+        constexpr unsigned threads = 256;
+        const dim3 grid(std::min(16u, (maxsize + threads - 1) / threads), ninputs);
+        orin_smolvla_probe_scan<<<grid, threads, 0, stream>>>(inputs, flag);
+        return count - 1;
+    }
+    return 0;
+}
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ float orin_bf16_round(float x) {
+    return ggml_cuda_cast<float>(ggml_cuda_cast<nv_bfloat16>(x));
+}
+
+template <ggml_op op, bool round_left>
+static __global__ void orin_smolvla_element_round(const float * a, const float * b, float * dst,
+                                                 unsigned count, unsigned width, bool broadcast) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float x = round_left ? orin_bf16_round(a[i]) : a[i];
+    float value;
+    if constexpr (op == GGML_OP_ADD) {
+        value = x + b[broadcast ? i % width : i];
+    } else if constexpr (op == GGML_OP_MUL) {
+        value = x * b[broadcast ? i % width : i];
+    } else {
+        value = ggml_cuda_op_silu_single(x);
+    }
+    dst[i] = orin_bf16_round(value);
+}
+
+static bool orin_round_pair(const ggml_cgraph * graph, int i, const ggml_tensor * from) {
+    if (i + 1 >= graph->n_nodes) return false;
+    const auto * bf = graph->nodes[i];
+    const auto * fp = graph->nodes[i + 1];
+    return bf->op == GGML_OP_CPY && fp->op == GGML_OP_CPY && bf->type == GGML_TYPE_BF16 && fp->type == GGML_TYPE_F32 &&
+           from && from->type == GGML_TYPE_F32 && bf->src[0] == from && bf->src[1] == bf && fp->src[0] == bf && fp->src[1] == fp &&
+           ggml_is_contiguous(from) && ggml_is_contiguous(bf) && ggml_is_contiguous(fp) && !fp->view_src &&
+           ggml_are_same_shape(from, bf) && ggml_are_same_shape(from, fp) && ggml_node_has_n_uses(graph, i, 2) &&
+           ggml_can_fuse(graph, i, {GGML_OP_CPY}) && ggml_can_fuse(graph, i + 1, {GGML_OP_CPY});
+}
+
+static int ggml_cuda_try_orin_element_round(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    static const bool enabled = [] {
+        const char * p = getenv("GGML_CUDA_ORIN_ELEMENT_ROUND");
+        return !p || strcmp(p, "0") != 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != 870 || i + 2 >= graph->n_nodes) return 0;
+    constexpr unsigned threads = 256;
+    const auto * first = graph->nodes[i];
+    const bool round_left = first->op == GGML_OP_CPY;
+    const int p = i + (round_left ? 2 : 0);
+    if (p + 2 >= graph->n_nodes) return 0;
+    const auto * op = graph->nodes[p];
+    const auto * a = op->src[0];
+    const auto * b = op->src[1];
+    const auto * dst = graph->nodes[p + 2];
+    if (!a || a->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) ||
+        !ggml_are_same_shape(a, op) || !ggml_node_has_n_uses(graph, p, 1) || !ggml_can_fuse(graph, p, {op->op}) ||
+        !orin_round_pair(graph, p + 1, op)) return 0;
+    if (round_left) {
+        if (op->op != GGML_OP_ADD || a != graph->nodes[i + 1] || !orin_round_pair(graph, i, first->src[0]) ||
+            !ggml_node_has_n_uses(graph, i + 1, 2)) return 0;
+        a = first->src[0];
+    }
+    bool broadcast = false;
+    if (op->op == GGML_OP_ADD || op->op == GGML_OP_MUL) {
+        if (!b || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b)) return 0;
+        broadcast = !ggml_are_same_shape(b, op);
+        if (broadcast && !(b->ne[0] == op->ne[0] && ggml_is_vector(b))) return 0;
+    } else if (op->op == GGML_OP_UNARY && ggml_get_unary_op(op) == GGML_UNARY_OP_SILU) {
+        b = nullptr;
+    } else {
+        return 0;
+    }
+    auto disjoint_or_same = [&](const ggml_tensor * src, bool same_shape) {
+        const auto x = reinterpret_cast<uintptr_t>(src->data);
+        const auto y = reinterpret_cast<uintptr_t>(dst->data);
+        if (x == y && same_shape) return true;
+        return x <= y ? y - x >= ggml_nbytes(src) : x - y >= ggml_nbytes(dst);
+    };
+    if (!disjoint_or_same(a, true) || (b && !disjoint_or_same(b, !broadcast))) return 0;
+    const int64_t elements = ggml_nelements(dst);
+    if (elements <= 0 || elements > INT_MAX) return 0;
+    const unsigned blocks = (unsigned(elements) + threads - 1) / threads;
+    const auto * x = static_cast<const float *>(a->data);
+    const auto * y = b ? static_cast<const float *>(b->data) : nullptr;
+    auto * out = static_cast<float *>(dst->data);
+    auto stream = ctx.stream();
+    const unsigned width = (unsigned) dst->ne[0];
+    if (op->op == GGML_OP_ADD) {
+        if (round_left) {
+            orin_smolvla_element_round<GGML_OP_ADD, true><<<blocks, threads, 0, stream>>>(x, y, out, elements, width, broadcast);
+        } else {
+            orin_smolvla_element_round<GGML_OP_ADD, false><<<blocks, threads, 0, stream>>>(x, y, out, elements, width, broadcast);
+        }
+    } else if (op->op == GGML_OP_MUL) {
+        orin_smolvla_element_round<GGML_OP_MUL, false><<<blocks, threads, 0, stream>>>(x, y, out, elements, width, broadcast);
+    } else {
+        orin_smolvla_element_round<GGML_OP_UNARY, false><<<blocks, threads, 0, stream>>>(x, y, out, elements, width, false);
+    }
+    return round_left ? 4 : 2;
 }
 #endif
 
@@ -3391,8 +3638,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_try_orin_vision_ffn(*cuda_ctx, cgraph, i)) {
-        return 3;
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (const int skip = ggml_cuda_try_orin_vision_ffn(*cuda_ctx, cgraph, i)) return skip;
+        if (ggml_cuda_try_orin_vision_bias(*cuda_ctx, cgraph, i)) return 1;
+    }
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_SCALE) {
+        if (const int skip = ggml_cuda_try_smolvla_probes(*cuda_ctx, cgraph, i)) return skip;
+    }
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL || node->op == GGML_OP_UNARY || node->op == GGML_OP_CPY) {
+        if (const int skip = ggml_cuda_try_orin_element_round(*cuda_ctx, cgraph, i)) return skip;
     }
 #endif
 

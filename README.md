@@ -829,6 +829,7 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA Camera Pipeline on Jetson Orin](docs/smolvla-orin-vision-pipeline.md) | Overlap host RGB preprocessing with GPU vision encoding. |
 | [SmolVLA K/V Layout on Jetson Orin](docs/smolvla-orin-kv-layout.md) | Request-local CUDA cross-K/V packing, vision V transpose, and the 200 ms target. |
 | [SmolVLA Vision FFN on Jetson Orin](docs/smolvla-orin-vision-ffn.md) | Exact vision FFN fusion, Expert synchronization, and measured progress toward 200 ms. |
+| [SmolVLA Exact CUDA Fusions on Jetson Orin](docs/smolvla-orin-element-probes.md) | Vision bias, grouped finite probes, and explicit BF16 rounding fusions. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |
