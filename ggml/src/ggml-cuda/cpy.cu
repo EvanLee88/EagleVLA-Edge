@@ -407,6 +407,28 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Idefics3 vision V: [64,12,1024] -> contiguous [1024,64,12].
+// Each tile reads consecutive head channels and writes consecutive tokens.
+static __global__ void cpy_orin_vision_v(const uint32_t * src, uint32_t * dst) {
+    __shared__ uint32_t tile[32][33];
+    const int head = blockIdx.z;
+    const int channel = blockIdx.x * 32 + threadIdx.x;
+    const int token = blockIdx.y * 32 + threadIdx.y;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        tile[threadIdx.y + j][threadIdx.x] = src[channel + 64 * (head + 12 * (token + j))];
+    }
+    __syncthreads();
+    const int out_token = blockIdx.y * 32 + threadIdx.x;
+    const int out_channel = blockIdx.x * 32 + threadIdx.y;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        dst[out_token + 1024 * (out_channel + j + 64 * head)] = tile[threadIdx.x][threadIdx.y + j];
+    }
+}
+#endif
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -498,6 +520,20 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (ggml_cuda_info().devices[ctx.device].cc == 870 &&
+            ne00 == 1024 && ne01 == 64 && ne02 == 12 && src0->ne[3] == 1 &&
+            nb00 == 12 * 64 * sizeof(float) && nb01 == sizeof(float) && nb02 == 64 * sizeof(float) &&
+            ggml_are_same_shape(src0, src1) && ggml_is_contiguous(src1)) {
+            const auto x = reinterpret_cast<uintptr_t>(src0_ddc);
+            const auto y = reinterpret_cast<uintptr_t>(src1_ddc);
+            if ((x < y ? y - x : x - y) >= 1024 * 64 * 12 * sizeof(float)) {
+                cpy_orin_vision_v<<<dim3(2, 32, 12), dim3(32, 8), 0, main_stream>>>(
+                    reinterpret_cast<const uint32_t *>(src0_ddc), reinterpret_cast<uint32_t *>(src1_ddc));
+                return;
+            }
+        }
+#endif
         if (can_be_transposed) {
             ggml_cpy_scalar_cuda<float, float, true>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

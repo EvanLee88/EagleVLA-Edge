@@ -50,8 +50,10 @@ int main(int argc, char ** argv) {
     std::vector<float> noise(50 * 32);
     for (size_t i = 0; i < noise.size(); ++i) noise[i] = std::sin(float(i) * 0.03f);
     std::vector<float> first;
+    resident_override packed("SMOLVLA_EXPERT_PACK_CROSS");
+    if (!packed.set("1")) return 1;
     // Same shape with changed values and masks, shape changes, and a return to A.
-    const int tokens[] = {3, 3, 2, 3};
+    const int tokens[] = {241, 241, 2, 241};
     const int seeds[] = {1, 2, 3, 1};
     for (int test = 0; test < 4; ++test) {
         const size_t n = size_t(tokens[test]);
@@ -96,14 +98,14 @@ int main(int argc, char ** argv) {
         }
         if (backend.backend == smolvla_backend::cuda) {
             resident_override chain("SMOLVLA_EXPERT_CHAIN"), step("SMOLVLA_EXPERT_STEP");
-            const char * modes[][2] = {{"0", "0"}, {"1", "0"}, {"1", "1"}, {"1", "0"}};
+            const char * modes[][3] = {{"0", "0", "1"}, {"1", "0", "1"}, {"1", "1", "0"}, {"1", "1", "1"}, {"1", "1", "0"}, {"1", "1", "1"}};
             for (const auto & mode : modes) {
                 std::vector<float> switched;
-                if (!chain.set(mode[0]) || !step.set(mode[1]) ||
+                if (!chain.set(mode[0]) || !step.set(mode[1]) || !packed.set(mode[2]) ||
                     !expert->sample(noise, keys, values, mask, switched, error) ||
                     !exact(switched, reference)) {
-                    std::fprintf(stderr, "same-handle Expert chain=%s step=%s case=%d failed: %s\n",
-                                 mode[0], mode[1], test, error.c_str());
+                    std::fprintf(stderr, "same-handle Expert chain=%s step=%s pack=%s case=%d failed: %s\n",
+                                 mode[0], mode[1], mode[2], test, error.c_str());
                     return 1;
                 }
             }

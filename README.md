@@ -421,6 +421,8 @@ to override a CUDA build, or `SMOLVLA_DEVICE` to select a device other than `CUD
 CUDA uses a single resident Prefix layer-chain graph and a complete Expert velocity-step graph by default
 (action/time encode, 16 Expert layers, final normalization and velocity projection).
 `SMOLVLA_PREFIX_CHAIN=0` restores the previous single-layer resident graphs.
+The CUDA velocity-step path packs cross-attention K/V once per request on the device;
+`SMOLVLA_EXPERT_PACK_CROSS=0` restores the previous per-step layout path.
 `SMOLVLA_EXPERT_STEP=0` selects the 16-layer-chain comparison path;
 `SMOLVLA_EXPERT_CHAIN=0` selects single-layer Expert graphs, overriding the step selection.
 `SMOLVLA_PREFIX_RESIDENT=0` and `SMOLVLA_EXPERT_RESIDENT=0` independently
@@ -825,6 +827,7 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA Vision on Jetson Orin](docs/smolvla-orin-vision-optimization.md) | Vision softmax and RGB preprocessing optimizations, latency, and bitwise validation. |
 | [SmolVLA Prefix on Jetson Orin](docs/smolvla-orin-prefix-optimization.md) | CUDA Prefix chain, latency, and bitwise K/V validation. |
 | [SmolVLA Camera Pipeline on Jetson Orin](docs/smolvla-orin-vision-pipeline.md) | Overlap host RGB preprocessing with GPU vision encoding. |
+| [SmolVLA K/V Layout on Jetson Orin](docs/smolvla-orin-kv-layout.md) | Request-local CUDA cross-K/V packing, vision V transpose, and the 200 ms target. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |

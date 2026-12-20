@@ -769,6 +769,25 @@ struct resident_expert_chain {
     ggml_tensor * actions = nullptr, * time = nullptr;
     resident_expert_chain(int threads, const smolvla_backend_options & options) : combined(threads, options, true) {}
 };
+
+struct resident_expert_cross {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ggml_init({1024 * 1024, nullptr, true}), ggml_free};
+    graph_scheduler runtime;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * input[8][2] = {};
+    ggml_tensor * packed[8][2] = {};
+    ggml_tensor * validation = nullptr;
+    size_t tokens = 0;
+    resident_expert_cross(int threads, const smolvla_backend_options & backend) : runtime(threads, backend) {}
+};
+
+// [64,1,5,tokens] -> [64,3,5,tokens], so head h reads KV head h/3.
+ggml_tensor * expert_expand_gqa(ggml_context * ctx, ggml_tensor * t, size_t tokens) {
+    t = ggml_reshape_4d(ctx, t, 64, 1, 5, tokens);
+    t = ggml_repeat_4d(ctx, t, 64, 3, 5, tokens);
+    return ggml_reshape_3d(ctx, t, 64, 15, tokens);
+}
+
 }
 
 struct smolvla_expert_mlp::impl {
@@ -1084,7 +1103,8 @@ namespace {
 // Layer is inferred so the private implementation type stays private.
 template<class Layer>
 void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * candidate,
-                                 Layer * state, ggml_tensor * hidden, size_t prefix_tokens, bool chain = false) {
+                                 Layer * state, ggml_tensor * hidden, size_t prefix_tokens, bool chain = false,
+                                 bool packed_cross = false) {
     const size_t kv_tokens = state->cross ? prefix_tokens : prefix_tokens + 50;
     auto retain = [](ggml_tensor * t) {
         // Preserve staged graph boundaries in this combined graph. Keeping
@@ -1095,8 +1115,9 @@ void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * ca
         while (t->view_src) { t = t->view_src; ggml_set_output(t); }
     };
     candidate->hidden = hidden;
-    candidate->prefix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 5, prefix_tokens);
-    candidate->prefix_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 5, prefix_tokens);
+    candidate->prefix_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, packed_cross ? 15 : 5, prefix_tokens);
+    candidate->prefix_v = packed_cross ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, prefix_tokens, 64, 15) :
+                                        ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 5, prefix_tokens);
     candidate->positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 50);
     candidate->mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv_tokens, 50);
     for (auto * input : {candidate->prefix_k, candidate->prefix_v, candidate->positions, candidate->mask}) ggml_set_input(input);
@@ -1143,19 +1164,16 @@ void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * ca
         k = ggml_concat(ctx, k, suffix_k, 2);
         v = ggml_concat(ctx, v, suffix_v, 2);
     }
-    validate(k); validate(v); // original attention's finite K/V checks
-    auto expand_gqa = [&](ggml_tensor * t) {
-        // [64,1,5,tokens] -> [64,3,5,tokens] gives adjacent triples
-        // (head h reads KV head h/3), not modulo-5 head broadcasting.
-        t = ggml_reshape_4d(ctx, t, 64, 1, 5, kv_tokens);
-        t = ggml_repeat_4d(ctx, t, 64, 3, 5, kv_tokens);
-        return ggml_reshape_3d(ctx, t, 64, 15, kv_tokens);
-    };
-    k = expand_gqa(k); v = expand_gqa(v);
-    retain(k); retain(v);
+    ggml_tensor * vp = v;
+    if (!packed_cross) {
+        validate(k); validate(v); // original attention's finite K/V checks
+        k = expert_expand_gqa(ctx, k, kv_tokens);
+        v = expert_expand_gqa(ctx, v, kv_tokens);
+        retain(k); retain(v);
+        vp = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+    }
     auto * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
     auto * kp = ggml_permute(ctx, k, 0, 2, 1, 3);
-    auto * vp = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
     auto * scores = ggml_mul_mat(ctx, kp, qp);
     auto * probabilities = ggml_soft_max_ext(ctx, scores, candidate->mask, 0.125f, 0.0f);
     if (!state->cross) probabilities = round(probabilities);
@@ -1293,9 +1311,10 @@ bool smolvla_expert_mlp::forward_impl(const float * hidden, const float * prefix
 struct smolvla_expert::impl {
     std::vector<std::unique_ptr<smolvla_expert_mlp>> layers;
     std::unique_ptr<smolvla_action_input> projections;
-    std::unique_ptr<resident_expert_chain> chain, step;
-    // Both graphs reference layer and projection weights; destroy them first.
-    ~impl() { step.reset(); chain.reset(); }
+    std::unique_ptr<resident_expert_chain> chain, step, packed_step;
+    std::unique_ptr<resident_expert_cross> cross;
+    // These graphs reference layer and projection weights; destroy them first.
+    ~impl() { cross.reset(); packed_step.reset(); step.reset(); chain.reset(); }
 };
 smolvla_expert::smolvla_expert() : state(new impl) {}
 smolvla_expert::~smolvla_expert() = default;
@@ -1358,7 +1377,9 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
     const char * step_mode = std::getenv("SMOLVLA_EXPERT_STEP");
     // Default to the qualified complete velocity-step graph; explicit 0 keeps the layer chain.
     const bool complete_step = chain && (!step_mode || std::strcmp(step_mode, "1") == 0);
-    auto & chain_cache = complete_step ? state->step : state->chain;
+    const char * packed_mode = std::getenv("SMOLVLA_EXPERT_PACK_CROSS");
+    const bool packed = complete_step && (!packed_mode || std::strcmp(packed_mode, "1") == 0);
+    auto & chain_cache = complete_step ? (packed ? state->packed_step : state->step) : state->chain;
     bool prepared = false;
 #if defined(SMOLVLA_NVTX)
     size_t step_index = 0;
@@ -1392,9 +1413,11 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                 float_mask(work.self_mask, work.self_float_mask);
                 float_mask(work.cross_mask, work.cross_float_mask);
             }
-            for (size_t i = 1; i < state->layers.size(); i += 2) {
-                SMOLVLA_PROFILE_SCOPE_ID("smolvla.expert.cross_kv_precompute", i);
-                if (!state->layers[i]->prepare_cross_kv(keys[i].data(), values[i].data(), mask.size(), work, err)) return false;
+            if (!packed) {
+                for (size_t i = 1; i < state->layers.size(); i += 2) {
+                    SMOLVLA_PROFILE_SCOPE_ID("smolvla.expert.cross_kv_precompute", i);
+                    if (!state->layers[i]->prepare_cross_kv(keys[i].data(), values[i].data(), mask.size(), work, err)) return false;
+                }
             }
             prepared = true;
         }
@@ -1421,7 +1444,7 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                 auto * hidden = combined.hidden;
                 for (size_t i = 0; i < state->layers.size(); ++i) {
                     auto & layer = candidate->layers[i];
-                    build_resident_expert_layer(ctx, &layer, state->layers[i]->state.get(), hidden, mask.size(), true);
+                    build_resident_expert_layer(ctx, &layer, state->layers[i]->state.get(), hidden, mask.size(), true, packed && (i % 2 != 0));
                     hidden = layer.result;
                     combined.validation = combined.validation ? ggml_add(ctx, combined.validation, layer.validation) : layer.validation;
                 }
@@ -1450,20 +1473,91 @@ bool smolvla_expert::sample(const std::vector<float> & noise, const std::vector<
                 chain_cache = std::move(candidate);
                 for (bool & uploaded : work.resident_uploaded) uploaded = false;
             }
+            if (packed && !work.resident_uploaded[1]) {
+                SMOLVLA_PROFILE_SCOPE("smolvla.expert.cross_kv_packed");
+                const size_t tokens = mask.size();
+                for (size_t i = 1; i < state->layers.size(); i += 2) {
+                    for (size_t j = 0; j < tokens * 320; ++j) {
+                        if (!std::isfinite(keys[i][j]) || !std::isfinite(values[i][j])) {
+                            err = "non-finite prefix cache"; return false;
+                        }
+                    }
+                }
+                if (!state->cross || state->cross->tokens != tokens) {
+                    auto & first = *state->layers[0]->state;
+                    auto candidate = std::make_unique<resident_expert_cross>(first.threads, first.backend);
+                    auto * ctx = candidate->ctx.get();
+                    if (!ctx || !candidate->runtime.sched) { err = "cannot initialize packed cross KV"; return false; }
+                    candidate->graph = ggml_new_graph(ctx);
+                    for (size_t i = 1; i < state->layers.size(); i += 2) {
+                        auto & weights = *state->layers[i]->state;
+                        for (size_t j = 0; j < 2; ++j) {
+                            auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 320, tokens);
+                            ggml_set_input(input);
+                            // All sixteen inputs are uploaded before this graph runs.
+                            ggml_set_output(input);
+                            candidate->input[i/2][j] = input;
+                            auto * projected = ggml_mul_mat(ctx, j ? weights.v : weights.k, input);
+                            // Retain the original F32 projection and test it before
+                            // use; the subsequent layout ops only copy its values.
+                            ggml_set_output(projected);
+                            auto * probe = ggml_sum(ctx, ggml_scale(ctx, projected, 0.0f));
+                            candidate->validation = candidate->validation ? ggml_add(ctx, candidate->validation, probe) : probe;
+                            auto * kv = expert_expand_gqa(ctx, projected, tokens);
+                            if (j) kv = ggml_cont(ctx, ggml_permute(ctx, kv, 1, 2, 0, 3));
+                            for (auto * t = kv; t; t = t->view_src) ggml_set_output(t);
+                            candidate->packed[i/2][j] = kv;
+                            ggml_build_forward_expand(candidate->graph, kv);
+                        }
+                    }
+                    ggml_set_output(candidate->validation);
+                    ggml_build_forward_expand(candidate->graph, candidate->validation);
+                    if (!candidate->runtime.allocate(candidate->graph)) { err = "cannot allocate packed cross KV graph"; return false; }
+                    candidate->tokens = tokens;
+                    state->cross = std::move(candidate);
+                }
+                auto & cross = *state->cross;
+                float validation = 0.0f;
+                ggml_status status;
+                {
+                    // Both allocations are on the selected CUDA device. Queue D2D
+                    // on the preparation stream and drain before running the step.
+                    std::lock_guard<std::mutex> lock(cross.runtime.backends->mutex);
+                    auto * gpu = cross.runtime.backends->cuda.get();
+                    for (size_t i = 1; i < state->layers.size(); i += 2) {
+                        ggml_backend_tensor_set_async(gpu, cross.input[i/2][0], keys[i].data(), 0, keys[i].size() * sizeof(float));
+                        ggml_backend_tensor_set_async(gpu, cross.input[i/2][1], values[i].data(), 0, values[i].size() * sizeof(float));
+                    }
+                    status = ggml_backend_sched_graph_compute_async(cross.runtime.sched.get(), cross.graph);
+                    if (status == GGML_STATUS_SUCCESS) {
+                        for (size_t i = 1; i < state->layers.size(); i += 2) {
+                            auto & layer = chain_cache->layers[i];
+                            ggml_backend_tensor_copy_async(gpu, gpu, cross.packed[i/2][0], layer.prefix_k);
+                            ggml_backend_tensor_copy_async(gpu, gpu, cross.packed[i/2][1], layer.prefix_v);
+                        }
+                        ggml_backend_tensor_get_async(gpu, cross.validation, &validation, 0, sizeof(validation));
+                    }
+                    ggml_backend_sched_synchronize(cross.runtime.sched.get());
+                }
+                if (status != GGML_STATUS_SUCCESS) { state->cross.reset(); err = "packed cross KV graph failed"; return false; }
+                if (!std::isfinite(validation)) { err = "invalid key/value"; return false; }
+            }
             // Per-request flags, never cache contents solely by tensor shape.
             for (size_t i = 0; i < state->layers.size(); ++i) {
                 if (work.resident_uploaded[i]) continue;
                 const bool cross = state->layers[i]->state->cross;
-                const auto & k = cross ? work.projected_k[i] : keys[i];
-                const auto & v = cross ? work.projected_v[i] : values[i];
-                for (size_t j = 0; j < k.size(); ++j) if (!std::isfinite(k[j]) || !std::isfinite(v[j])) {
-                    err = "invalid key/value"; return false;
+                auto & layer = chain_cache->layers[i];
+                if (!packed || !cross) {
+                    const auto & k = cross ? work.projected_k[i] : keys[i];
+                    const auto & v = cross ? work.projected_v[i] : values[i];
+                    for (size_t j = 0; j < k.size(); ++j) if (!std::isfinite(k[j]) || !std::isfinite(v[j])) {
+                        err = "invalid key/value"; return false;
+                    }
+                    ggml_backend_tensor_set(layer.prefix_k, k.data(), 0, k.size() * sizeof(float));
+                    ggml_backend_tensor_set(layer.prefix_v, v.data(), 0, v.size() * sizeof(float));
                 }
                 const auto & positions = cross ? work.cross_positions : work.self_positions;
                 const auto & float_mask = cross ? work.cross_float_mask : work.self_float_mask;
-                auto & layer = chain_cache->layers[i];
-                ggml_backend_tensor_set(layer.prefix_k, k.data(), 0, k.size() * sizeof(float));
-                ggml_backend_tensor_set(layer.prefix_v, v.data(), 0, v.size() * sizeof(float));
                 ggml_backend_tensor_set(layer.positions, positions.data(), 0, positions.size() * sizeof(int32_t));
                 ggml_backend_tensor_set(layer.mask, float_mask.data(), 0, float_mask.size() * sizeof(float));
                 work.resident_uploaded[i] = true;
