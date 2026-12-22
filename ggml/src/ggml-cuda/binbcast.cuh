@@ -10,3 +10,6 @@ void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_fused_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse);
 void ggml_cuda_op_fused_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse);
+
+// Request-level SmolVLA GQA V pack dispatch policy (per process).
+bool ggml_cuda_smolvla_gqa_values(int cc);

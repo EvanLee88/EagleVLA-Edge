@@ -430,7 +430,64 @@ static void ggml_cuda_op_bin_bcast(
     }
 }
 
+bool ggml_cuda_smolvla_gqa_values(int cc) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Enable Orin by default; Thor must be explicitly opted in pending hardware qualification.
+    static const auto mode = [] {
+        const char * env = getenv("SMOLVLA_GQA_PACK_VALUES");
+        return !env ? -1 : (strcmp(env, "1") == 0 ? 1 : 0);
+    }();
+    return (cc == 870 && mode != 0) || (cc == 1100 && mode == 1);
+#else
+    GGML_UNUSED(cc);
+    return false;
+#endif
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Read contiguous channels, then write contiguous tokens for each GQA head.
+static __global__ void smolvla_gqa_value_repeat(const uint32_t * input, uint32_t * out, int tokens) {
+    __shared__ uint32_t tile[32][33];
+    const int head = blockIdx.z;
+    const int channel = blockIdx.x * 32 + threadIdx.x;
+    const int token = blockIdx.y * 32 + threadIdx.y;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (token + j < tokens) tile[threadIdx.y + j][threadIdx.x] = input[channel + 64 * (head + 5 * (token + j))];
+    }
+    __syncthreads();
+    const int out_token = blockIdx.y * 32 + threadIdx.x;
+    if (out_token >= tokens) return;
+    const int out_channel = blockIdx.x * 32 + threadIdx.y;
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        const auto x = tile[threadIdx.x][threadIdx.y + j];
+        const int offset = out_token + tokens * (out_channel + j + 192 * head);
+        out[offset] = x;
+        out[offset + tokens * 64] = x;
+        out[offset + tokens * 128] = x;
+    }
+}
+#endif
+
 void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const auto * src = dst->src[0];
+    if (src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src->ne[0] > 0 && src->ne[0] <= 1024 && src->ne[1] == 64 && src->ne[2] == 1 && src->ne[3] == 5 &&
+        src->nb[0] == 320 * sizeof(float) && src->nb[1] == sizeof(float) && src->nb[3] == 64 * sizeof(float) &&
+        dst->ne[0] == src->ne[0] && dst->ne[1] == 64 && dst->ne[2] == 3 && dst->ne[3] == 5 && ggml_is_contiguous(dst) &&
+        ggml_cuda_smolvla_gqa_values(ggml_cuda_info().devices[ctx.device].cc)) {
+        const auto a = reinterpret_cast<uintptr_t>(src->data), b = reinterpret_cast<uintptr_t>(dst->data);
+        if (((a | b) % alignof(uint32_t) == 0) &&
+            (a <= b ? b - a >= size_t(src->ne[0]) * 320 * sizeof(float) : a - b >= ggml_nbytes(dst))) {
+            const int tokens = src->ne[0];
+            smolvla_gqa_value_repeat<<<dim3(2, (tokens + 31) / 32, 5), dim3(32, 8), 0, ctx.stream()>>>(
+                static_cast<const uint32_t *>(src->data), static_cast<uint32_t *>(dst->data), tokens);
+            return;
+        }
+    }
+#endif
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat, 0>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
 }
 

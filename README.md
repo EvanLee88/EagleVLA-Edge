@@ -833,6 +833,7 @@ See the [FlashRT repository](https://github.com/flashrt-project/FlashRT) for ins
 | [SmolVLA Vision FFN on Jetson Orin](docs/smolvla-orin-vision-ffn.md) | Exact vision FFN fusion, Expert synchronization, and measured progress toward 200 ms. |
 | [SmolVLA Exact CUDA Fusions on Jetson Orin](docs/smolvla-orin-element-probes.md) | Vision bias, grouped finite probes, and explicit BF16 rounding fusions. |
 | [SmolVLA Device K/V Bridge on Jetson Orin](docs/smolvla-orin-device-kv.md) | Device-resident Prefix-to-Expert K/V and the sub-200 ms p95 benchmark. |
+| [SmolVLA CUDA GQA Value Layout](docs/smolvla-cuda-gqa-values.md) | Exact value packing, Orin results, and the Thor opt-in qualification path. |
 | [SmolVLA CPU Comparison](docs/smolvla-cpu-comparison.md) | Compare foreground HTTP actions with LeRobot. |
 | [In-process NumPy API](docs/python_api.md) | Direct pybind11 PI0/PI0.5 inference without a server or FlashRT. |
 | [Foreground Server API](docs/foreground_server_usage.md) | Session lifecycle, endpoints, response fields, and operational notes. |

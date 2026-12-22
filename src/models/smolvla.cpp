@@ -140,6 +140,7 @@ struct graph_backends {
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu{nullptr, ggml_backend_free};
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cuda{nullptr, ggml_backend_free};
     std::string error;
+    bool pack_gqa_values = false;
     // Independent handles may be prewarmed together and later used by different
     // threads. The shared backend's scratch/CUDA context is not reentrant.
     std::mutex mutex;
@@ -151,7 +152,11 @@ struct graph_backends {
         ggml_backend_cpu_set_n_threads(cpu.get(), threads);
         if (options.backend == smolvla_backend::cuda) {
             cuda.reset(ggml_backend_dev_init(device, nullptr));
-            if (!cuda) error = "cannot initialize SmolVLA CUDA device: " + options.device;
+            if (!cuda) { error = "cannot initialize SmolVLA CUDA device: " + options.device; return; }
+            using query = bool (*)(ggml_backend_dev_t);
+            auto * reg = ggml_backend_dev_backend_reg(device);
+            auto enabled = reinterpret_cast<query>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_smolvla_gqa_values"));
+            pack_gqa_values = enabled && enabled(device);
         }
     }
     ggml_backend_t primary() const { return cuda ? cuda.get() : cpu.get(); }
@@ -803,6 +808,13 @@ ggml_tensor * expert_expand_gqa(ggml_context * ctx, ggml_tensor * t, size_t toke
     return ggml_reshape_3d(ctx, t, 64, 15, tokens);
 }
 
+// Materialize [tokens,64,15] directly from compact [64,5,tokens].
+// The adjacent triples still read KV head h/3.
+ggml_tensor * pack_resident_values(ggml_context * ctx, ggml_tensor * v, size_t tokens) {
+    auto * view = ggml_permute(ctx, ggml_reshape_4d(ctx, v, 64, 1, 5, tokens), 1, 2, 3, 0);
+    return ggml_reshape_3d(ctx, ggml_repeat_4d(ctx, view, tokens, 64, 3, 5), tokens, 64, 15);
+}
+
 }
 
 struct smolvla_expert_mlp::impl {
@@ -1184,9 +1196,15 @@ void build_resident_expert_layer(ggml_context * ctx, resident_expert_inputs * ca
     if (!packed_cross) {
         validate(k); validate(v); // original attention's finite K/V checks
         k = expert_expand_gqa(ctx, k, kv_tokens);
-        v = expert_expand_gqa(ctx, v, kv_tokens);
-        retain(k); retain(v);
-        vp = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+        retain(k);
+        if (state->execution->pack_gqa_values) {
+            vp = pack_resident_values(ctx, v, kv_tokens);
+            retain(vp);
+        } else {
+            v = expert_expand_gqa(ctx, v, kv_tokens);
+            retain(v);
+            vp = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+        }
     }
     auto * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
     auto * kp = ggml_permute(ctx, k, 0, 2, 1, 3);
@@ -1534,8 +1552,13 @@ bool smolvla_expert::sample_impl(const std::vector<float> & noise, const std::ve
                             ggml_set_output(projected);
                             auto * probe = finite_probe(ctx, projected);
                             candidate->validation = merge_probes(ctx, candidate->validation, probe);
-                            auto * kv = expert_expand_gqa(ctx, projected, tokens);
-                            if (j) kv = ggml_cont(ctx, ggml_permute(ctx, kv, 1, 2, 0, 3));
+                            ggml_tensor * kv;
+                            if (j && candidate->runtime.backends->pack_gqa_values) {
+                                kv = pack_resident_values(ctx, projected, tokens);
+                            } else {
+                                kv = expert_expand_gqa(ctx, projected, tokens);
+                                if (j) kv = ggml_cont(ctx, ggml_permute(ctx, kv, 1, 2, 0, 3));
+                            }
                             for (auto * t = kv; t; t = t->view_src) ggml_set_output(t);
                             candidate->packed[i/2][j] = kv;
                             ggml_build_forward_expand(candidate->graph, kv);
@@ -1693,7 +1716,7 @@ struct prefix_layer_outputs {
 // Both CUDA paths must preserve the same former staged boundaries and casts.
 prefix_layer_outputs build_resident_prefix_layer(ggml_context * ctx, const layer_weights & w,
                                                 ggml_tensor * input, ggml_tensor * positions,
-                                                ggml_tensor * mask, size_t n, int l) {
+                                                ggml_tensor * mask, size_t n, int l, bool pack_values) {
     prefix_layer_outputs result;
     auto retain=[](ggml_tensor * t) {
         // A view alone does not protect its allocation root from
@@ -1740,10 +1763,17 @@ prefix_layer_outputs build_resident_prefix_layer(ggml_context * ctx, const layer
             retain(t);
             return t;
         };
-        k=expand(k); v=expand(v);
+        k=expand(k);
         auto * qp=ggml_permute(ctx,q,0,2,1,3);
         auto * kp=ggml_permute(ctx,k,0,2,1,3);
-        auto * vp=ggml_cont(ctx,ggml_permute(ctx,v,1,2,0,3));
+        ggml_tensor * vp;
+        if (pack_values) {
+            vp=pack_resident_values(ctx,v,n);
+            retain(vp);
+        } else {
+            v=expand(v);
+            vp=ggml_cont(ctx,ggml_permute(ctx,v,1,2,0,3));
+        }
         auto * scores=ggml_mul_mat(ctx,kp,qp);
         auto * probabilities=round(ggml_soft_max_ext(ctx,scores,mask,0.125f,0.0f));
         auto * attn=ggml_mul_mat(ctx,vp,probabilities);
@@ -2018,7 +2048,8 @@ bool smolvla_prefix::forward_impl(const std::vector<float> & prefix, const std::
             auto * current=candidate->input;
             for (int l=0;l<layers;++l) {
                 auto & layer=candidate->layer[l];
-                layer=build_resident_prefix_layer(ctx,state->w[l],current,candidate->positions,candidate->mask,n,l);
+                layer=build_resident_prefix_layer(ctx,state->w[l],current,candidate->positions,candidate->mask,n,l,
+                                                  candidate->runtime.backends->pack_gqa_values);
                 append_prefix_layer(candidate->graph,layer);
                 current=layer.hidden;
             }
@@ -2090,7 +2121,8 @@ bool smolvla_prefix::forward_impl(const std::vector<float> & prefix, const std::
                     cache->mask=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,n,n);
                     ggml_set_input(cache->mask);
                 }
-                const auto layer=build_resident_prefix_layer(ctx,w,cache->input,cache->positions,cache->mask,n,l);
+                const auto layer=build_resident_prefix_layer(ctx,w,cache->input,cache->positions,cache->mask,n,l,
+                                                              cache->runtime.backends->pack_gqa_values);
                 cache->output=layer.hidden;
                 cache->output2=layer.key;
                 cache->output3=layer.value;
